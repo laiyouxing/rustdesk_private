@@ -100,25 +100,40 @@ pub fn status_json() -> String {
 }
 
 fn run_rdp(port: u16) {
-    std::process::Command::new("cmdkey")
-        .arg("/delete:localhost")
-        .output()
-        .ok();
+    // mstsc 连接 RDP 时只认 TERMSRV/<host> 类型的凭据。旧实现有两个问题：
+    //   1) 用 "cmdkey /generic:localhost" 保存——/generic: 本身是合法的，
+    //      但它存的是「通用凭据」，mstsc 不读这个类型，所以配置里的账号密码
+    //      从来没被 RDP 登录用上；
+    //   2) 只用 "/delete:localhost" 删除——删的是通用凭据，删不掉残留的
+    //      TERMSRV/localhost，导致 mstsc 一直自动用旧凭据登录、不弹输入框，
+    //      用户无法选择或自行输入用户名密码。
+    // 这里两种 target 都清理一遍，回到干净状态；有预存凭据时按 TERMSRV 的
+    // 正确类型写入；没有预存凭据时保持清理结果，让 mstsc 正常弹框现场输入。
+    // 这样「预存的自动带上」与「连接时现场输入」两种方式都可用。
+    for target in ["localhost", "TERMSRV/localhost"] {
+        std::process::Command::new("cmdkey")
+            .arg(format!("/delete:{}", target))
+            .output()
+            .ok();
+    }
     let username = std::env::var("rdp_username").unwrap_or_default();
     let password = std::env::var("rdp_password").unwrap_or_default();
     if !username.is_empty() || !password.is_empty() {
-        let mut args = vec!["/generic:localhost".to_owned()];
+        let mut args = vec!["/add:TERMSRV/localhost".to_owned()];
         if !username.is_empty() {
             args.push(format!("/user:{}", username));
         }
         if !password.is_empty() {
             args.push(format!("/pass:{}", password));
         }
-        println!("{:?}", args);
+        // 不打印 args：里面含明文密码，避免泄露到日志/控制台。
+        log::info!("run_rdp: saved RDP credentials for TERMSRV/localhost");
         std::process::Command::new("cmdkey")
             .args(&args)
             .output()
             .ok();
+    } else {
+        log::info!("run_rdp: no saved RDP credentials, mstsc will prompt for them");
     }
     std::process::Command::new("mstsc")
         .arg(format!("/v:localhost:{}", port))
