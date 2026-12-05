@@ -1646,8 +1646,11 @@ class _FileManagerViewState extends State<FileManagerView> {
     final text = _locationStatus.value == LocationStatus.pathLocation
         ? controller.directory.value.path
         : _searchText.value;
+    // Select all on entry so typing replaces the current path instead of
+    // being appended to it (otherwise "<current path>C:\xxx" is sent and
+    // fails silently).
     final textController = TextEditingController(text: text)
-      ..selection = TextSelection.collapsed(offset: text.length);
+      ..selection = TextSelection(baseOffset: 0, extentOffset: text.length);
     return Row(
       children: [
         SvgPicture.asset(
@@ -1667,8 +1670,15 @@ class _FileManagerViewState extends State<FileManagerView> {
               ),
             ),
             controller: textController,
-            onSubmitted: (path) {
-              controller.openDirectory(path);
+            onSubmitted: (path) async {
+              // Surface failures to the user instead of failing silently.
+              final ok = await controller.openDirectory(path, notifyOnError: true);
+              if (ok) {
+                // Jump succeeded: go back to the breadcrumb view showing the
+                // new directory. On failure keep the text field so the user can
+                // correct the path.
+                _locationStatus.value = LocationStatus.bread;
+              }
             },
             onChanged: _locationStatus.value == LocationStatus.fileSearchBar
                 ? (searchText) => onSearchText(searchText, isLocal)

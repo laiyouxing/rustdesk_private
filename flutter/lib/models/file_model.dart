@@ -434,24 +434,32 @@ class FileController {
     await openDirectory(directory.value.path);
   }
 
-  Future<void> openDirectory(String path, {bool isBack = false}) async {
+  /// Returns true on success, false on failure.
+  Future<bool> openDirectory(String path,
+      {bool isBack = false, bool notifyOnError = false}) async {
     if (path == ".") {
-      refresh();
-      return;
+      await refresh();
+      return true;
     }
     if (path == "..") {
       goToParentDirectory();
-      return;
+      return true;
     }
     if (!isBack) {
       pushHistory();
     }
     final showHidden = options.value.showHidden;
     final isWindows = options.value.isWindows;
-    // process /C:\ -> C:\ on Windows
-    if (isWindows && path.length > 1 && path[0] == '/') {
+    // process /C:\ -> C:\ on Windows (used by the "This PC" root entry).
+    // Only strip the leading slash for the exact "/X:" drive form, so that
+    // POSIX paths (/home/xxx) and UNC paths (//server/share) are left intact.
+    if (isWindows &&
+        path.length > 2 &&
+        path[0] == '/' &&
+        RegExp(r'^[A-Za-z]$').hasMatch(path[1]) &&
+        path[2] == ':') {
       path = path.substring(1);
-      if (path[path.length - 1] != '\\') {
+      if (!path.endsWith('\\')) {
         path = "$path\\";
       }
     }
@@ -463,8 +471,14 @@ class FileController {
         // 同步操作：记住本会话当前所在的远程目录，文件同步时按它落盘。
         SyncController.instance.updateFileTransferDir(sessionId, fd.path);
       }
+      return true;
     } catch (e) {
       debugPrint("Failed to openDirectory $path: $e");
+      if (notifyOnError) {
+        showToast(translate(
+            "Failed to open directory. Please check the path and permissions."));
+      }
+      return false;
     }
   }
 

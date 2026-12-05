@@ -376,6 +376,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Unpin Toolbar", ""),
         ("Recording", ""),
         ("Directory", ""),
+        ("Failed to open directory. Please check the path and permissions.", ""),
         ("Automatically record incoming sessions", ""),
         ("Automatically record outgoing sessions", ""),
         ("Change", ""),
