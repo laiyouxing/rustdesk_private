@@ -638,13 +638,23 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn add_port_forward(&self, port: i32, remote_host: String, remote_port: i32) {
         let mut config = self.load_config();
-        if config
-            .port_forwards
-            .iter()
-            .filter(|x| x.0 == port)
-            .next()
-            .is_some()
-        {
+        if let Some(existing) = config.port_forwards.iter().find(|x| x.0 == port) {
+            // 旧实现直接 return：用户改了远程端口再点「新建」，列表不出现新行、
+            // 也没有任何提示，看起来像按钮失灵。重复的同一条配置保持静默，
+            // 冲突但目标不同时明确告诉用户该怎么处理。
+            if existing.1 == remote_host && existing.2 == remote_port {
+                log::info!("port forward {} already exists, ignored", port);
+            } else {
+                self.msgbox(
+                    "error",
+                    "Port Forward",
+                    &format!(
+                        "本地端口 {} 已转发到 {}:{}，请先删除该转发或换一个本地端口。",
+                        port, existing.1, existing.2
+                    ),
+                    "",
+                );
+            }
             return;
         }
         let pf = (port, remote_host, remote_port);
@@ -1304,7 +1314,28 @@ impl<T: InvokeUiSession> Session<T> {
         }
     }
 
+    /// 连接真正成功（登录完成）后复位重连状态。
+    ///
+    /// `reconnect_count` 只增不清零会让 Session::handle_login_error 永远认为
+    /// "还在重连"，于是密码错误/空密码时不再弹框，用户再也输不了密码。
+    /// 复位后如果下一次掉线，mark_reconnecting 会重新把它加上去。
+    pub fn reset_reconnect_state(&self) {
+        self.reconnect_count.store(0, Ordering::SeqCst);
+        // 这里在网络线程里调用：锁若已中毒，panic 会直接打死该会话的 io_loop，
+        // 用户只会看到"连接已断开"且再也不能重连，所以用容错写法。
+        if let Ok(mut lc) = self.lc.write() {
+            lc.reconnecting = false;
+        }
+    }
+
+    /// 发起一次重连（旧 UI 入口，忽略"是否真的发起"的结果）。
     pub fn reconnect(&self, force_relay: bool) {
+        let _ = self.try_reconnect(force_relay);
+    }
+
+    /// 发起一次重连；返回 false 表示本次调用什么都没做
+    /// （会话已卡在 Connecting 且未到超时阈值，UI 不该弹"正在连接"）。
+    pub fn try_reconnect(&self, force_relay: bool) -> bool {
         // 1. If current session is connecting, do not reconnect — UNLESS the
         //    connection has been stuck in Connecting for too long (僵死)。
         //    旧逻辑在 Connecting 时无条件 return，一旦某轮 io_loop 卡在
@@ -1318,7 +1349,7 @@ impl<T: InvokeUiSession> Session<T> {
             match connection_round_state_lock.state {
                 ConnectionState::Connecting => {
                     if !connection_round_state_lock.is_connect_stuck() {
-                        return;
+                        return false;
                     }
                     log::warn!(
                         "Reconnect: connection stuck in Connecting > {}s, forcing a new round",
@@ -1349,6 +1380,7 @@ impl<T: InvokeUiSession> Session<T> {
         *lock = Some(std::thread::spawn(move || {
             io_loop(cloned, round);
         }));
+        true
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -2162,13 +2194,25 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     let mut remote = Remote::new(handler, receiver, sender);
     // Auto-reconnect with exponential backoff to survive transient outages
     // such as Windows login/session switch (host process may restart).
-    // 首次连接失败后最多自动重连 5 次（1s / 1.5s / 2.25s / 3.4s / 5s），
+    // 连续失败后最多自动重连 5 次（1s / 1.5s / 2.25s / 3.4s / 5s），
     // 仍失败就放弃并明确提示"连接已断开"，不再无限重试。
+    //
+    // 注意：这里的预算必须是「连续失败次数」，任何一次真正建连成功都要清零。
+    // 原来用 `for retry in 0..=max_reconnects` 时 retry 是整场会话内累计的，
+    // 连接成功也不复位——用户长时间使用中累计掉线 6 次（移动端切换 Wi-Fi/蜂窝
+    // 网络、息屏、飞行模式各断几次）后就再也不重连，只能关页面重开。
     let max_reconnects: u32 = 5;
     let mut delay = 1.0f32;
-    for retry in 0..=max_reconnects {
-        if retry > 0 {
-            log::info!("Connection lost, auto-reconnect attempt #{}/{} (delay={:.1}s)", retry, max_reconnects, delay);
+    let mut retry: u32 = 0;
+    let mut first_attempt = true;
+    loop {
+        if !first_attempt {
+            log::info!(
+                "Connection lost, auto-reconnect attempt #{}/{} (delay={:.1}s)",
+                retry + 1,
+                max_reconnects,
+                delay
+            );
             // 标记为重连：Session::handle_login_error 据此区分"网络波动误报密码错误"，
             // 保留已保存的密码自动重试，避免反复弹"重新输入密码"；
             // 无密码/手动接收场景：重连时跳过"输入密码"弹框，直接发空密码由对端接受。
@@ -2176,6 +2220,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
             sleep(delay).await;
             delay = (delay * 1.5).min(15.0);
         }
+        first_attempt = false;
         remote.io_loop(&key, &token, round).await;
         // 只有"会话彻底结束"才停止重连：用户主动关闭、或对端发来 CloseReason。
         // 直连流出错/看门狗超时/网络波动都会走到这里，但那些情况应当继续
@@ -2185,14 +2230,24 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
         if remote.no_reconnect {
             break;
         }
+        if remote.established() {
+            // 上一轮真正连上过（登录完成）：这次掉线不算"连续失败"，
+            // 重新给满 5 次预算，并复位重连计数让密码框恢复可用。
+            retry = 0;
+            delay = 1.0;
+            remote.reset_reconnect_state();
+        } else {
+            retry += 1;
+        }
         // 文件传输会话：重连前落盘当前进度并清空内存任务，
         // 使新连接建立后通过 load_last_jobs 从磁盘按 file_num 自动续传，
         // 避免残留任务向全新的被控端连接发送数据块而被丢弃导致传输失败。
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         remote.prepare_file_jobs_for_reconnect().await;
-        // 5 次重连都失败：明确告诉用户连接已断开，不再自动重连。
-        if retry == max_reconnects {
+        // 连续 5 次重连都失败：明确告诉用户连接已断开，不再自动重连。
+        if retry > max_reconnects {
             remote.notify_reconnect_exhausted();
+            break;
         }
     }
     let _ = remote.sync_jobs_status_to_local().await;

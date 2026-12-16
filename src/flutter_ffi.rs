@@ -265,12 +265,19 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
+    // 先关闭该 UI 的事件流，再摘 handler。
+    // `remove_session_by_session_id` 会把 handler 从 session_handlers 里删掉，
+    // 之后 `close_event_stream` 取不到 handler 就静默 no-op——Dart 侧的 Stream
+    // 永远收不到 close（FRB 的 sink 只在显式 close 时才结束），于是订阅泄漏、
+    // 移动端 `closed` 标志也不复位，第二次连接的所有事件都会被丢弃。
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.close_event_stream(session_id);
+    }
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         // `release_remote_keys` is not required for mobile platforms in common cases.
         // But we still call it to make the code more stable.
         #[cfg(any(target_os = "android", target_os = "ios"))]
         crate::keyboard::release_remote_keys("map");
-        session.close_event_stream(session_id);
         session.close();
     }
 }
@@ -317,10 +324,21 @@ pub fn session_get_is_recording(session_id: SessionID) -> SyncReturn<bool> {
 }
 
 pub fn session_reconnect(session_id: SessionID, force_relay: bool) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.reconnect(force_relay);
+    // 只有真的发起了新一轮连接，才给 UI 弹"正在连接"。
+    // 会话已被移除、或仍卡在 Connecting 未到超时阈值时，reconnect 不会做任何事，
+    // 此时弹窗会让界面永远停在等待画面（既没有连接也没有错误可等）。
+    let started = if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.try_reconnect(force_relay)
+    } else {
+        log::warn!(
+            "Reconnect requested for a session that no longer exists: {}",
+            session_id
+        );
+        false
+    };
+    if started {
+        session_on_waiting_for_image_dialog_show(session_id);
     }
-    session_on_waiting_for_image_dialog_show(session_id);
 }
 
 pub fn session_toggle_option(session_id: SessionID, value: String) {
@@ -2853,10 +2871,17 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::is_permanent_password_set().to_string();
     } else if key == "local-permanent-password-set" {
         return ui_interface::is_local_permanent_password_set().to_string();
-    } else if key == "port-forward-status" {
+    } else if key == "port-forward-status" || key.starts_with("port-forward-status:") {
         // 端口转发窗口用它显示当前链路（直连/中继）和流量。
+        // 带上 peer id 时只返回该会话那条隧道，避免多会话之间互相显示对方的状态；
+        // 不带则返回最近一次使用的那条（兼容旧调用）。
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        return crate::port_forward::status_json();
+        {
+            let peer_id = key
+                .strip_prefix("port-forward-status:")
+                .map(|id| id.to_owned());
+            return crate::port_forward::status_json(peer_id.as_deref());
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         return String::new();
     } else {

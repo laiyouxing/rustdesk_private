@@ -1470,10 +1470,19 @@ class _WallTileState extends State<_WallTile> {
       _pendingBatch = null;
       if (pending != null) unawaited(_applyBatchSettings(pending));
     });
-    ffi.start(
-      peerId,
-      password: widget.peer.password.isEmpty ? null : widget.peer.password,
-    );
+    // 画面墙里再开一个会话可能因为"同 peer 的会话已在别处运行"失败。
+    // 旧实现没有接住，这一格只会一直转到 12s 超时，看不出原因。
+    try {
+      ffi.start(
+        peerId,
+        password: widget.peer.password.isEmpty ? null : widget.peer.password,
+      );
+    } catch (e) {
+      if (mounted && _ffi == ffi) {
+        _failWith('$e'.replaceFirst('Bad state: ', ''));
+      }
+      return;
+    }
     ffi.ffiModel.updateEventListener(ffi.sessionId, peerId);
     unawaited(_loadQuality());
     _slowTimer?.cancel();

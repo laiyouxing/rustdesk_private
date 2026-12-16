@@ -62,7 +62,7 @@ class _PortForwardPageState extends State<PortForwardPage>
   final TextEditingController remotePortController = TextEditingController();
   RxList<_PortForward> pfs = RxList.empty(growable: true);
   /// 隧道运行状态：链路类型（直连/中继）、活跃连接数、累计流量等。
-  /// 数据由 Rust 端经 main_get_common("port-forward-status") 下发。
+  /// 数据由 Rust 端经 main_get_common("port-forward-status:<peer id>") 下发。
   /// 注意：必须声明成 RxMap，GetX 里 RxMap 无法赋给 Rx<Map<..>>。
   final RxMap<String, dynamic> tunnelStat = <String, dynamic>{}.obs;
   Timer? _statTimer;
@@ -329,7 +329,9 @@ class _PortForwardPageState extends State<PortForwardPage>
 
   void refreshTunnelStatus() {
     try {
-      final raw = bind.mainGetCommonSync(key: 'port-forward-status');
+      // 带上 peer id：多个隧道窗口并存时各看各的，不会显示别的会话的端口/流量/报错。
+      final raw =
+          bind.mainGetCommonSync(key: 'port-forward-status:${widget.id}');
       if (raw.isNotEmpty) {
         final obj = jsonDecode(raw);
         if (obj is Map<String, dynamic>) {

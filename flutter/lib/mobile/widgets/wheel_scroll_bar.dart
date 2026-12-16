@@ -84,8 +84,12 @@ class _MobileWheelScrollBarState extends State<MobileWheelScrollBar> {
   /// 一次最多补 8 格，快速滑动时不至于把事件刷爆。
   void _sendWheel(int ticks) {
     final steps = ticks.abs().clamp(1, 8);
-    // 正数 = 滚轮向下，与三指拖动/鼠标滚轮的约定一致（见 remote_input.dart）。
-    final direction = ticks.isNegative ? -1 : 1;
+    // `InputModel.scroll()` 的正值表示「滚轮向上」：桌面端是把 Flutter
+    // `PointerScrollEvent` 的向下位移取反后才发的（见 input_model.dart
+    // `onPointerSignalImage`），服务端 Windows 收到正值即
+    // `MOUSEEVENTF_WHEEL > 0`（向上滚）。
+    // 所以手指下滑（ticks 为正）必须发 -1，才和轨道两端的上下箭头一致。
+    final direction = ticks.isNegative ? 1 : -1;
     for (var i = 0; i < steps; i++) {
       try {
         widget.inputModel.scroll(direction);

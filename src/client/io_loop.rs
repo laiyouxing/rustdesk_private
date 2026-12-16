@@ -207,6 +207,18 @@ impl<T: InvokeUiSession> Remote<T> {
         self.handler.lc.write().unwrap().reconnecting = true;
     }
 
+    /// 本次 `io_loop` 调用期间是否真正建连成功（已完成登录）。
+    /// 外层重连环用它判断"这次掉线是成功之后的掉线"，从而复位重连预算。
+    pub fn established(&self) -> bool {
+        self.is_connected
+    }
+
+    /// 建连成功后复位重连计数：既让"自动重连预算"重新给满，
+    /// 也让 Session::handle_login_error 不再把后续的密码错误当成网络波动。
+    pub fn reset_reconnect_state(&self) {
+        self.handler.reset_reconnect_state();
+    }
+
     /// 自动重连次数耗尽后的明确提示：会话已断开，不再自动重连。
     ///
     /// 之前重连耗尽后是静默退出，界面停在最后一帧，看起来像"卡死"。

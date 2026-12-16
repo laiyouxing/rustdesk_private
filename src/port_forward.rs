@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::client::*;
 use hbb_common::{
-    allow_err, bail,
+    allow_err, anyhow, bail,
     config::READ_TIMEOUT,
     futures::{FutureExt, SinkExt, StreamExt},
     log,
@@ -17,6 +17,11 @@ use hbb_common::{
 
 /// 隧道当前状态，供界面展示（用户需要知道现在到底走直连还是中继）。
 /// 用 Mutex 静态量而不是走配置，避免频繁写配置文件。
+///
+/// 按 peer id 分条目存放：同时开多条隧道、或者在多个会话之间切换时，
+/// 界面只会看到自己那条隧道的状态。原来是单个全局槽，A 页面会显示 B 的
+/// 本地端口/累计流量/最近失败原因（新会话首屏还会直接显示上一次的报错）。
+#[derive(Clone, Default)]
 struct TunnelStatus {
     /// 当前活跃的转发连接数（每来一个本地 TCP 连接算一条）。
     active: usize,
@@ -33,19 +38,32 @@ struct TunnelStatus {
     last_error: String,
 }
 
-static TUNNEL_STATUS: Mutex<TunnelStatus> = Mutex::new(TunnelStatus {
-    active: 0,
-    direct: false,
-    secure: false,
-    local_port: 0,
-    remote_host: String::new(),
-    remote_port: 0,
-    bytes: 0,
-    last_error: String::new(),
-});
+// Vec 可以用 const 初始化（HashMap 不行），条目数等于"用过端口转发的 peer 数"，很小。
+static TUNNEL_STATUS: Mutex<Vec<(String, TunnelStatus)>> = Mutex::new(Vec::new());
 
-fn status_set_connected(direct: bool, secure: bool, local_port: i32, remote_host: &str, remote_port: i32) {
-    if let Ok(mut s) = TUNNEL_STATUS.lock() {
+fn with_status(peer_id: &str, f: impl FnOnce(&mut TunnelStatus)) {
+    let Ok(mut v) = TUNNEL_STATUS.lock() else {
+        return;
+    };
+    let idx = match v.iter().position(|(id, _)| id == peer_id) {
+        Some(i) => i,
+        None => {
+            v.push((peer_id.to_owned(), TunnelStatus::default()));
+            v.len() - 1
+        }
+    };
+    f(&mut v[idx].1);
+}
+
+fn status_set_connected(
+    peer_id: &str,
+    direct: bool,
+    secure: bool,
+    local_port: i32,
+    remote_host: &str,
+    remote_port: i32,
+) {
+    with_status(peer_id, |s| {
         s.active = s.active.saturating_add(1);
         s.direct = direct;
         s.secure = secure;
@@ -53,53 +71,60 @@ fn status_set_connected(direct: bool, secure: bool, local_port: i32, remote_host
         s.remote_host = remote_host.to_owned();
         s.remote_port = remote_port;
         s.last_error.clear();
-    }
+    });
 }
 
-fn status_set_closed(nbytes: u64) {
-    if let Ok(mut s) = TUNNEL_STATUS.lock() {
+fn status_set_closed(peer_id: &str, nbytes: u64) {
+    with_status(peer_id, |s| {
         s.active = s.active.saturating_sub(1);
         s.bytes = s.bytes.saturating_add(nbytes);
-    }
+    });
 }
 
-fn status_set_error(err: &str) {
-    if let Ok(mut s) = TUNNEL_STATUS.lock() {
+fn status_set_error(peer_id: &str, err: &str) {
+    with_status(peer_id, |s| {
         s.last_error = err.to_owned();
+    });
+}
+
+/// 监听退出（用户关闭标签页/会话结束）时清零，避免下一次会话首屏带着旧数据。
+fn status_reset(peer_id: &str) {
+    if let Ok(mut v) = TUNNEL_STATUS.lock() {
+        v.retain(|(id, _)| id != peer_id);
     }
 }
 
 /// 供界面读取的隧道状态（JSON）。
-/// 通过已有的 `main_get_common("port-forward-status")` 通道下发，不需要新增 FFI 绑定。
-pub fn status_json() -> String {
+/// 通过已有的 `main_get_common("port-forward-status:<peer id>")` 通道下发，
+/// 不需要新增 FFI 绑定；不带 peer id 时返回最近一次使用的那条（兼容旧调用）。
+pub fn status_json(peer_id: Option<&str>) -> String {
     let s = match TUNNEL_STATUS.lock() {
-        Ok(s) => s,
+        Ok(v) => {
+            let found = match peer_id {
+                Some(id) => v.iter().find(|(pid, _)| pid == id).map(|(_, s)| s.clone()),
+                None => v.last().map(|(_, s)| s.clone()),
+            };
+            match found {
+                Some(s) => s,
+                None => return String::new(),
+            }
+        }
         Err(_) => return String::new(),
     };
-    // 先取出拷贝，避免 json! 宏对 MutexGuard 内部字段做移动。
-    let active = s.active;
-    let direct = s.direct;
-    let secure = s.secure;
-    let local_port = s.local_port;
-    let remote_host = s.remote_host.clone();
-    let remote_port = s.remote_port;
-    let bytes = s.bytes;
-    let last_error = s.last_error.clone();
-    drop(s);
     serde_json::json!({
-        "active": active,
-        "direct": direct,
-        "secure": secure,
-        "local_port": local_port,
-        "remote_host": remote_host,
-        "remote_port": remote_port,
-        "bytes": bytes,
-        "last_error": last_error,
+        "active": s.active,
+        "direct": s.direct,
+        "secure": s.secure,
+        "local_port": s.local_port,
+        "remote_host": s.remote_host,
+        "remote_port": s.remote_port,
+        "bytes": s.bytes,
+        "last_error": s.last_error,
     })
     .to_string()
 }
 
-fn run_rdp(port: u16) {
+fn run_rdp(port: u16) -> ResultType<()> {
     // mstsc 连接 RDP 时只认 TERMSRV/<host> 类型的凭据。旧实现有两个问题：
     //   1) 用 "cmdkey /generic:localhost" 保存——/generic: 本身是合法的，
     //      但它存的是「通用凭据」，mstsc 不读这个类型，所以配置里的账号密码
@@ -111,10 +136,13 @@ fn run_rdp(port: u16) {
     // 正确类型写入；没有预存凭据时保持清理结果，让 mstsc 正常弹框现场输入。
     // 这样「预存的自动带上」与「连接时现场输入」两种方式都可用。
     for target in ["localhost", "TERMSRV/localhost"] {
-        std::process::Command::new("cmdkey")
+        // 删除失败是常态（本来就没有这条凭据），只记日志，不影响后续流程。
+        if let Err(err) = std::process::Command::new("cmdkey")
             .arg(format!("/delete:{}", target))
             .output()
-            .ok();
+        {
+            log::info!("run_rdp: delete credential {} failed: {err}", target);
+        }
     }
     let username = std::env::var("rdp_username").unwrap_or_default();
     let password = std::env::var("rdp_password").unwrap_or_default();
@@ -127,19 +155,40 @@ fn run_rdp(port: u16) {
             args.push(format!("/pass:{}", password));
         }
         // 不打印 args：里面含明文密码，避免泄露到日志/控制台。
-        log::info!("run_rdp: saved RDP credentials for TERMSRV/localhost");
-        std::process::Command::new("cmdkey")
-            .args(&args)
-            .output()
-            .ok();
+        log::info!("run_rdp: saving RDP credentials for TERMSRV/localhost");
+        if let Err(err) = std::process::Command::new("cmdkey").args(&args).output() {
+            // 存凭据失败不致命：mstsc 仍然会弹框让用户现场输入。
+            log::warn!("run_rdp: cmdkey add failed, mstsc will prompt instead: {err}");
+        }
     } else {
         log::info!("run_rdp: no saved RDP credentials, mstsc will prompt for them");
     }
+    // mstsc 拉起失败（被组策略禁用、精简系统没有 mstsc.exe 等）必须报出来：
+    // 原来 `.spawn().ok()` 把错误丢掉，隧道照样显示"已连接"，用户看不到 RDP 窗口
+    // 也没有任何提示。
     std::process::Command::new("mstsc")
         .arg(format!("/v:localhost:{}", port))
         .spawn()
-        .ok();
+        .map(|_| ())
+        .map_err(|err| anyhow::anyhow!("无法启动 mstsc: {err}"))
 }
+
+/// 会话结束时清掉为 mstsc 写进本机凭据库的 RDP 密码。
+///
+/// 不清的话，审计过 A 机之后密码会一直留在本机：之后任何手工的
+/// `mstsc localhost` 都会拿被审计机器的账号自动登录（凭据残留 + 用错账号）。
+#[cfg(target_os = "windows")]
+pub fn clear_rdp_credentials() {
+    for target in ["localhost", "TERMSRV/localhost"] {
+        std::process::Command::new("cmdkey")
+            .arg(format!("/delete:{}", target))
+            .output()
+            .ok();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn clear_rdp_credentials() {}
 
 pub async fn listen(
     id: String,
@@ -171,7 +220,11 @@ pub async fn listen(
         );
     }
     if is_rdp {
-        run_rdp(addr.port());
+        if let Err(err) = run_rdp(addr.port()) {
+            status_set_error(&id, &err.to_string());
+            interface.msgbox("error", "RDP", &err.to_string(), "");
+            return Err(err);
+        }
     }
     let mut ui_receiver = ui_receiver;
     // 注意：循环里的 `addr` 是被 accept 的连接方地址（临时端口），
@@ -189,12 +242,20 @@ pub async fn listen(
                     Ok(Some((stream, direct, secure, keep_alive))) => {
                         let interface = interface.clone();
                         let target = format!("{}:{}", remote_host, remote_port);
-                        status_set_connected(direct, secure, listen_port, &remote_host, remote_port);
+                        status_set_connected(
+                            &id,
+                            direct,
+                            secure,
+                            listen_port,
+                            &remote_host,
+                            remote_port,
+                        );
+                        let status_id = id.clone();
                         tokio::spawn(async move {
                             let began = std::time::Instant::now();
                             match run_forward(forward, stream, secure, keep_alive).await {
                                 Ok(nbytes) => {
-                                    status_set_closed(nbytes);
+                                    status_set_closed(&status_id, nbytes);
                                     let elapsed = began.elapsed();
                                     log::info!(
                                         "connection from {:?} closed ({} bytes, {:?})",
@@ -205,7 +266,7 @@ pub async fn listen(
                                     // 秒断且零字节：几乎一定是目标端口没开/被拒绝。
                                     // 原实现这里只写 log，界面上毫无反馈，用户以为隧道没生效。
                                     if nbytes == 0 && elapsed.as_secs() < 2 {
-                                        status_set_error("目标端口没有服务在监听，或被防火墙/对端拒绝");
+                                        status_set_error(&status_id, "目标端口没有服务在监听，或被防火墙/对端拒绝");
                                         interface.msgbox(
                                             "error",
                                             "Port Forward",
@@ -218,8 +279,8 @@ pub async fn listen(
                                     }
                                 }
                                 Err(err) => {
-                                    status_set_closed(0);
-                                    status_set_error(&err.to_string());
+                                    status_set_closed(&status_id, 0);
+                                    status_set_error(&status_id, &err.to_string());
                                     interface.msgbox("error", "Error", &err.to_string(), "");
                                     log::info!("connection from {:?} closed with error", addr);
                                 }
@@ -227,10 +288,14 @@ pub async fn listen(
                         });
                     }
                     Err(err) => {
-                        status_set_error(&err.to_string());
+                        status_set_error(&id, &err.to_string());
                         interface.on_establish_connection_error(err.to_string());
                     }
-                    _ => {}
+                    // 登录阶段被 UI 中断（例如用户取消了密码输入）：错误已经由
+                    // handle_login_error 反馈给界面了，这里只记日志。
+                    Ok(None) => {
+                        log::info!("port forward: connection aborted during login from {:?}", addr);
+                    }
                 }
             }
             d = ui_receiver.recv() => {
@@ -239,13 +304,20 @@ pub async fn listen(
                         break;
                     }
                     Some(Data::NewRDP) => {
-                        println!("receive run_rdp from ui_receiver");
-                        run_rdp(addr.port());
+                        if let Err(err) = run_rdp(addr.port()) {
+                            status_set_error(&id, &err.to_string());
+                            interface.msgbox("error", "RDP", &err.to_string(), "");
+                        }
                     }
                     _ => {}
                 }
             }
         }
+    }
+    // 监听结束（关闭标签/会话结束）：清掉这条隧道的状态，下次会话从零开始。
+    status_reset(&id);
+    if is_rdp {
+        clear_rdp_credentials();
     }
     Ok(())
 }
@@ -360,7 +432,11 @@ async fn connect_and_login(
                 if let Some(Ok(bytes)) = res {
                     buffer.extend(bytes);
                 } else {
-                    return Ok(None);
+                    // 本地客户端在登录完成前就断开了（例如用户关掉 mstsc、
+                    // 或密码输到一半取消）。旧实现返回 Ok(None)，被 listen 的
+                    // `_ => {}` 静默吞掉，界面永远停在"连接中"。这里当成错误抛出，
+                    // 让上层给界面一个明确的结果。
+                    bail!("本地客户端在登录完成前断开连接");
                 }
             },
         }
@@ -375,7 +451,7 @@ async fn connect_and_login(
         stream.set_raw();
     }
     // 状态条（直连/中继、是否加密）由 status_set_connected 经
-    // main_get_common("port-forward-status") 下发，不需要再单独推事件。
+    // main_get_common("port-forward-status:<peer id>") 下发，不需要再单独推事件。
     if !buffer.is_empty() {
         if encrypted {
             allow_err!(stream.send_raw(buffer).await);

@@ -505,6 +505,10 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'exit_relative_mouse_mode') {
         // Handle exit shortcut from rdev grab loop (Ctrl+Alt on Win/Linux, Cmd+G on macOS)
         parent.target?.inputModel.exitRelativeMouseModeWithKeyRelease();
+      } else if (name == kEventAliveProbe) {
+        // Liveness probe from the Rust orphan-session watchdog. Reaching this
+        // branch already proves the window is alive; nothing to do. Handled
+        // explicitly only to keep it out of the "not handled" debug log.
       } else {
         debugPrint('Event is not handled in the fixed branch: $name');
       }
@@ -3745,6 +3749,15 @@ class FFI {
   var connType = ConnType.defaultConn;
   var closed = false;
 
+  /// 监听代次：每次 `start()` 自增。移动端所有页面共用同一个 FFI（和同一个
+  /// session id），旧页面遗留的 `stream.listen` 在收到 Rust 发来的 "close"
+  /// 时会把共享的 `closed` 置 true，从而把新页面的监听全部静音——表现为
+  /// "第二次连接永远停在正在连接、没有任何事件"。用代次让旧监听器自动失效。
+  int _listenGen = 0;
+
+  /// 当前监听代次。页面 dispose 时用它判断"关会话之前是否已经又开始了新连接"。
+  int get listenGen => _listenGen;
+
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
 
@@ -3841,6 +3854,8 @@ class FFI {
     List<int>? displays,
   }) {
     closed = false;
+    // 新一次 start 相当于新一代监听；旧页面遗留的监听器从此不再影响状态。
+    final listenGen = ++_listenGen;
     if (isMobile) mobileReset();
     assert(
         (!(isPortForward && isViewCamera)) &&
@@ -3870,7 +3885,6 @@ class FFI {
     // If tabWindowId != null, this session is a "tab -> window" one.
     // Else this session is a new one.
     if (isNewPeer) {
-      // ignore: unused_local_variable
       final addRes = bind.sessionAddSync(
         sessionId: sessionId,
         id: id,
@@ -3885,6 +3899,42 @@ class FFI {
         isSharedPassword: isSharedPassword ?? false,
         connToken: connToken,
       );
+      if (addRes != '') {
+        // 移动端所有页面共用同一个 session id：第二次 start 必然命中
+        // "same session id is found"，这是"接管已有会话"的正常情形——用新的
+        // 监听代次让旧页面的监听器失效即可，不能把错误吞掉后继续（原来会
+        // 静默导致新页面永远停在"正在连接"）。
+        // 其它错误（同一 peer 的同类连接已在别处运行）必须让调用方看到，
+        // 否则新页面照样会挂起，而且会把正在使用的会话踢掉。
+        final sameSession = addRes.contains('same session id is found') &&
+            !addRes.contains('different conn type');
+        if (!sameSession) {
+          // 同一 peer 的同类连接已经在别处运行（多窗口/画面墙并发点开）。
+          // 不能吞掉错误继续：这一页会永远停在"正在连接"。弹框说明原因并
+          // 放弃本次会话，避免把正在使用中的会话挤掉或静默挂起。
+          // Rust 侧 insert_session 现在对重复 (peer, conn_type) 直接返回
+          // "already exists"；这不是网络故障，而是明确的占用状态，单独说明。
+          final alreadyExisting = addRes.contains('already exists');
+          final msg = alreadyExisting
+              ? 'This peer is already connected in another window or tab.\n'
+                  'Close that connection first, then try again.\n\n$addRes'
+              : 'Unable to start session for $id:\n$addRes';
+          debugPrint(msg);
+          try {
+            dialogManager.show(
+              (setState, close, context) => CustomAlertDialog(
+                title: Text(translate('Connection Error')),
+                content: msgboxContent('error', 'Connection Error', msg),
+                actions: [dialogButton('OK', onPressed: close)],
+              ),
+            );
+          } catch (e) {
+            debugPrint('Failed to show start-session error dialog: $e');
+          }
+          return;
+        }
+        debugPrint('Reuse existing session $sessionId: $addRes');
+      }
     } else if (display != null) {
       if (displays == null) {
         debugPrint(
@@ -3945,7 +3995,7 @@ class FFI {
     final SimpleWrapper<bool> isToNewWindowNotified = SimpleWrapper(false);
     // Preserved for the rgba data.
     stream.listen((message) {
-      if (closed) return;
+      if (closed || listenGen != _listenGen) return;
       if (tabWindowId != null && !isToNewWindowNotified.value) {
         // Session is read to be moved to a new window.
         // Get the cached data and handle the cached data.
@@ -3974,7 +4024,11 @@ class FFI {
       () async {
         if (message is EventToUI_Event) {
           if (message.field0 == "close") {
-            closed = true;
+            // 只有当前代次的监听器才有权把会话标记为关闭；旧代次（已被新的
+            // start 接管）收到 close 属于正常替换，不能污染新会话的状态。
+            if (listenGen == _listenGen) {
+              closed = true;
+            }
             debugPrint('Exit session event loop');
             return;
           }

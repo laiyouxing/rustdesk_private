@@ -237,6 +237,10 @@ const String kKeyReverseMouseWheel = "reverse_mouse_wheel";
 
 const String kMsgboxTextWaitingForImage = 'Connected, waiting for image...';
 
+/// Liveness probe event pushed by the Rust orphan-session watchdog
+/// (`src/flutter.rs`, `ALIVE_PROBE_EVENT`). Must stay in sync with it.
+const String kEventAliveProbe = '__alive_probe';
+
 // the executable name of the portable version
 const String kEnvPortableExecutable = "RUSTDESK_APPNAME";
 

@@ -206,6 +206,14 @@ struct SessionHandler {
     // We need this variable to check if the display is in use before pushing rgba to flutter.
     displays: Vec<usize>,
     renderer: VideoRenderer,
+    // Consecutive failed UI liveness probes. A UI channel whose Dart port is gone
+    // (window closed abnormally / renderer crashed / killed) fails the probe, and
+    // the session is treated as an orphan connection once this reaches the limit.
+    orphan_probe_failures: u32,
+    // Watchdog ticks this handler has spent without any UI attached. A session
+    // whose window never showed up (e.g. the window failed to open) would
+    // otherwise hold the outgoing connection forever.
+    ui_absent_ticks: u32,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -1383,7 +1391,7 @@ pub fn session_add(
     );
 
     let session = Arc::new(session.clone());
-    sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
+    sessions::insert_session(session_id.to_owned(), conn_type, session.clone())?;
 
     Ok(session)
 }
@@ -2066,6 +2074,7 @@ pub(super) fn session_update_virtual_display(session: &FlutterSession, index: i3
 pub mod sessions {
 
     use super::*;
+    use hbb_common::log;
 
     lazy_static::lazy_static! {
         // peer -> peer session, peer session -> ui sessions
@@ -2256,19 +2265,43 @@ pub mod sessions {
     }
 
     #[inline]
-    pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
-        SESSIONS
+    pub fn insert_session(
+        session_id: SessionID,
+        conn_type: ConnType,
+        session: FlutterSession,
+    ) -> ResultType<()> {
+        let peer_id = session.get_id();
+        let key = (peer_id.clone(), conn_type);
+        // 失败 = 锁中毒：只说明别处曾 panic，表本身仍然可用，取 into_inner 继续。
+        let mut sessions = SESSIONS
             .write()
-            .unwrap()
-            .entry((session.get_id(), conn_type))
-            .or_insert(session)
+            .unwrap_or_else(|err| err.into_inner());
+        if sessions.contains_key(&key) {
+            // 同一 peer 的同类型连接已经存在。
+            // 这里原来用 `entry(key).or_insert(session)`：新的 FlutterSession
+            // （连同它的密码 / force_relay / conn_token）被直接丢弃，新 UI 的
+            // handler 挂到旧会话上。随后 session_start_ 会给旧流发 close 把
+            // 正在正常使用的窗口踢掉，而自己又因为 session_handlers.len() > 1
+            // 不会建立连接——新的窗口/画面墙就永远停在"正在连接"。
+            // 多窗口共享同一会话必须走 session_add_existed（tab -> window），
+            // 不能再走 session_add。
+            bail!(
+                "session for peer {} ({:?}) already exists",
+                peer_id,
+                conn_type
+            );
+        }
+        session
             .ui_handler
             .session_handlers
             .write()
-            .unwrap()
+            .unwrap_or_else(|err| err.into_inner())
             .insert(session_id, Default::default());
+        sessions.insert(key, session);
+        drop(sessions);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
+        Ok(())
     }
 
     #[inline]
@@ -2323,6 +2356,117 @@ pub mod sessions {
             *r#type == conn_type && s.session_handlers.read().unwrap().len() != 0
         })
     }
+
+    /// Event name used to probe whether a session's Dart side is still alive.
+    ///
+    /// The Dart side (`FFI.startEventListener`) handles this name with an empty
+    /// branch, so a live window consumes the event without side effects and
+    /// without logging; only the delivery result matters.
+    const ALIVE_PROBE_EVENT: &str = "__alive_probe";
+
+    /// Consecutive probe failures tolerated before a channel is declared dead.
+    /// More than one keeps a transient delivery hiccup from killing a session.
+    const ORPHAN_PROBE_FAILURE_LIMIT: u32 = 3;
+
+    /// How often the watchdog probes session UI channels.
+    const ORPHAN_WATCHDOG_INTERVAL_SECS: u64 = 5;
+
+    /// Watchdog ticks a freshly created session may spend without any UI
+    /// attached. `sessionAdd` and `sessionStart` are two separate FFI calls, so a
+    /// short window with no stream is normal; only a session that never gets a
+    /// window is orphaned. 12 ticks = 60s.
+    const UI_ABSENT_TICK_LIMIT: u32 = 12;
+
+    /// Probe every attached UI channel and return the sessions that no longer
+    /// have a live window.
+    ///
+    /// A window that is closed abnormally (renderer crash, engine destroyed
+    /// without `RemotePage.dispose()`, window killed) never runs
+    /// `bind.sessionClose`, so its outgoing connection stays registered here
+    /// while no window is left to show it — the "empty connection" case. Such a
+    /// channel's Dart port is closed, which makes `StreamSink::add` return
+    /// `false` (it reports the result of `Dart_PostCObject`), so a failed probe
+    /// is the signal that the window is gone.
+    ///
+    /// The callers must close the returned sessions only after this returns: the
+    /// read lock on `SESSIONS` is held for the duration of the scan, and closing
+    /// a session takes the same lock.
+    pub fn find_orphan_sessions() -> Vec<SessionID> {
+        let mut orphans = Vec::new();
+        // 看门狗跑在独立线程里：锁中毒时如果直接 panic，这线程就死了，
+        // 孤儿会话再也没人回收。毒化只意味着"某处曾 panic"，数据本身仍可用，
+        // 所以这里取 into_inner 继续巡检。
+        let sessions = SESSIONS
+            .read()
+            .unwrap_or_else(|err| err.into_inner());
+        for s in sessions.values() {
+            let mut handlers = s
+                .session_handlers
+                .write()
+                .unwrap_or_else(|err| err.into_inner());
+            for (sid, h) in handlers.iter_mut() {
+                // `sessionAdd` succeeded but no window ever attached a stream
+                // (the window failed to open, or was created and dropped before
+                // `session_start_`). Give startup a grace period, then treat it
+                // as an orphan too.
+                let Some(stream) = h.event_stream.as_ref() else {
+                    h.orphan_probe_failures = 0;
+                    h.ui_absent_ticks = h.ui_absent_ticks.saturating_add(1);
+                    if h.ui_absent_ticks >= UI_ABSENT_TICK_LIMIT {
+                        orphans.push(*sid);
+                    }
+                    continue;
+                };
+                // The borrow of `h` ends with this statement, so the counters can
+                // be updated below without tripping the borrow checker.
+                let alive = stream.add(EventToUI::Event(
+                    serde_json::json!({ "name": ALIVE_PROBE_EVENT }).to_string(),
+                ));
+                h.ui_absent_ticks = 0;
+                if alive {
+                    h.orphan_probe_failures = 0;
+                } else {
+                    h.orphan_probe_failures = h.orphan_probe_failures.saturating_add(1);
+                    if h.orphan_probe_failures >= ORPHAN_PROBE_FAILURE_LIMIT {
+                        orphans.push(*sid);
+                    }
+                }
+            }
+        }
+        orphans
+    }
+
+    /// Close the sessions returned by [`find_orphan_sessions`].
+    pub fn close_orphan_sessions(orphans: &[SessionID]) {
+        for id in orphans {
+            log::warn!(
+                "Closing orphan session {}: its window is gone but the outgoing connection was never closed",
+                id
+            );
+            // Returns `Some` only when this was the last UI attached to the
+            // peer; if another window still shows it, the connection stays.
+            if let Some(session) = remove_session_by_session_id(id) {
+                session.close();
+            }
+        }
+    }
+
+    /// Watchdog: periodically drop outgoing connections that lost their window.
+    ///
+    /// Desktop only — on Android/iOS the app is suspended when backgrounded,
+    /// which would make the liveness probe unreliable.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn start_orphan_watchdog() {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(
+                ORPHAN_WATCHDOG_INTERVAL_SECS,
+            ));
+            let orphans = find_orphan_sessions();
+            if !orphans.is_empty() {
+                close_orphan_sessions(&orphans);
+            }
+        });
+    }
 }
 
 pub(super) mod async_tasks {
@@ -2343,6 +2487,8 @@ pub(super) mod async_tasks {
     #[inline]
     pub fn start_flutter_async_runner() {
         std::thread::spawn(start_flutter_async_runner_);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        super::sessions::start_orphan_watchdog();
     }
 
     #[allow(dead_code)]

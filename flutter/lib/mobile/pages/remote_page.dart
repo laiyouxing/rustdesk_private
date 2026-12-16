@@ -137,6 +137,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   Future<void> dispose() async {
     WidgetsBinding.instance.removeObserver(this);
+    // `dispose()` 是 async，框架不会 await 它：接下来的每个 await 期间，
+    // 用户都可能已经点开下一个会话（移动端所有页面共用同一个 FFI 和 session id）。
+    // 记下当前监听代次，只有当没有新连接接管时才去关会话，否则会把刚建立的新会话
+    // 一起关掉（表现为"关页面后立刻重连一直卡在正在连接"）。
+    final listenGen = gFFI.listenGen;
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
     gFFI.dialogManager.hideMobileActionsOverlay(store: false);
@@ -146,7 +151,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     await gFFI.invokeMethod("enable_soft_keyboard", true);
     _mobileFocusNode.dispose();
     _physicalFocusNode.dispose();
-    await gFFI.close();
+    if (listenGen == gFFI.listenGen) {
+      await gFFI.close();
+    } else {
+      debugPrint('Skip session close: a new connection has taken over');
+    }
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
     gFFI.dialogManager.dismissAll();
