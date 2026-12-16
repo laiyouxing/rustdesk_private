@@ -2203,9 +2203,9 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
         //     安装，未勾选则回退为弹提示，由用户自己决定。
         //
         // ⚠️ 服务进程（--service）跑的是**另一份配置**（Windows 上服务与用户
-        // 进程使用不同 profile 的配置文件），读不到用户勾选的 allow-auto-update
-        // （`option2bool("allow-…", "")` = false）。所以**服务进程只处理
-        // force_update**；普通更新的静默安装/提示都由 UI 进程负责。
+        // 进程使用不同 profile 的配置文件），读不到用户在 UI 里勾选的
+        // allow-auto-update。所以**服务进程只处理 force_update**；普通更新的
+        // 静默安装/提示都由 UI 进程负责。
         let is_service = is_service_process();
         let auto_update_enabled = hbb_common::config::option2bool(
             hbb_common::config::keys::OPTION_ALLOW_AUTO_UPDATE,
