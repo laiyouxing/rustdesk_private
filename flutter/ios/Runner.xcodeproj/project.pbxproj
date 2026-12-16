@@ -402,6 +402,8 @@
 					"-framework",
 					"\"Photos\"",
 					"-framework",
+					"\"SystemConfiguration\"",
+					"-framework",
 					"\"QuartzCore\"",
 					"-framework",
 					"\"SDWebImage\"",
