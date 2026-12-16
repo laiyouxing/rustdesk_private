@@ -1598,7 +1598,9 @@ bool option2bool(String option, String value) {
       option == kOptionStopService ||
       option == kOptionDirectServer ||
       option == kOptionForceAlwaysRelay) {
-    res = value == "Y";
+    // 自动更新默认开启：空值（从未设置）视为已勾选，显式 "N" 才是关闭。
+    // 必须与 Rust 侧 hbb_common::config::option2bool 保持一致。
+    res = option == kOptionAllowAutoUpdate ? value != "N" : value == "Y";
   } else {
     // "" is true
     res = value != "N";
