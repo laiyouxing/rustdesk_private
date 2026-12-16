@@ -391,6 +391,11 @@ pub fn global_clean() {
 /// Background task: keep the UPnP mapping alive only while a remote desktop
 /// connection is active. Renews the lease (and re-probes LAN IP) when in use;
 /// lets the mapping expire when idle; re-maps on LAN IP change.
+///
+/// 只在非移动平台编译：函数体引用 `crate::server::active_remote_conn_count`，
+/// 而 `crate::server` 在 iOS 上不编译（lib.rs），若不 gate 会让 iOS 构建
+/// 以 "could not find `server` in the crate root" 直接失败。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn start_upnp_renew_task() {
     std::thread::spawn(|| {
         const RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1800); // 30 min, < 1h lease
