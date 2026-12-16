@@ -141,6 +141,18 @@ jobs:
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
+      # Windows runner 的 git-bash 已不再自带 unzip：subosito/flutter-action 的
+      # setup.sh 与下面 usbmmidd 解压都会以 “unzip: command not found” 失败，
+      # 导致 flutter 根本没装上，后续 flutter doctor/build 全部失败。
+      - name: Ensure unzip for git-bash (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
+          "$env:ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Checkout source code
         uses: actions/checkout@v4
         with:
@@ -364,6 +376,18 @@ jobs:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      # Windows runner 的 git-bash 已不再自带 unzip：subosito/flutter-action 的
+      # setup.sh 与下面 usbmmidd 解压都会以 “unzip: command not found” 失败，
+      # 导致 flutter 根本没装上，后续 flutter doctor/build 全部失败。
+      - name: Ensure unzip for git-bash (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
+          "$env:ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Checkout source code
         uses: actions/checkout@v4
