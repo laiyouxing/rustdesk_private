@@ -1809,7 +1809,9 @@ impl Drop for SilentUpdateLock {
 ///      （SYSTEM/LocalService）与用户进程用的是**不同 profile 的配置文件**，
 ///      只有这个文件两边都能看到（服务一定可写，UI 至少可读）。
 fn set_pending_update_notify(version: &str, url: &str) {
-    let value = format!("{}|{}", version, url);
+    // 带时间戳：客户端长期未启动时，这条记录可能已经过期（期间 API 又发布了
+    // 多个新版本），读取方据此判断是否还能直接用（见 take_pending_update_notify）。
+    let value = format!("{}|{}|{}", version, url, now_secs());
     if Config::get_option(PENDING_UPDATE_NOTIFY) == value {
         return;
     }
@@ -1837,10 +1839,19 @@ fn pending_update_file_paths() -> Vec<std::path::PathBuf> {
     paths
 }
 
-/// UI 进程启动时调用：若有"待提示的更新"，推一条 Flutter 事件把提示弹出来。
+/// 「待提示」记录的有效期（秒）。
 ///
-/// 返回 true 表示已接管本轮提示（调用方不必再自行检查一次，避免短时间弹两遍）。
-pub fn flush_pending_update_notify() -> bool {
+/// 这条记录是"服务进程检测到新版、但当时没有 UI 可提示"时留下的。如果客户端
+/// 这段时间一直没启动，期间 API 服务可能已经又发布了多个新版本，记录里的版本号
+/// 就过期了——启动时先弹它，用户看到的是"过期的更新"，而且不会再查最新版。
+/// 因此超过这个时限的记录一律丢弃，由调用方发起一次实时检查。
+const PENDING_UPDATE_MAX_AGE_SECS: u64 = 600;
+
+/// 取出并清空"待提示的更新"记录，返回 (版本, 地址, 原始串)。
+///
+/// 过期（超过 [`PENDING_UPDATE_MAX_AGE_SECS`]）、缺时间戳（旧格式）或已提示过
+/// 的记录都返回 None。
+fn take_pending_update_notify() -> Option<(String, String, String)> {
     // 优先读配置项（同 profile），读不到再读跨 profile 的落盘文件
     let mut raw = Config::get_option(PENDING_UPDATE_NOTIFY);
     if raw.trim().is_empty() {
@@ -1857,42 +1868,99 @@ pub fn flush_pending_update_notify() -> bool {
         }
     }
     let raw = raw.trim().to_string();
+    Config::set_option(PENDING_UPDATE_NOTIFY.to_owned(), String::new());
     if raw.is_empty() {
-        return false;
+        return None;
     }
     // 同一条已经提示过：不再重复（落盘文件删不掉时的兜底）
-    let already_shown = Config::get_option(PENDING_UPDATE_SHOWN) == raw;
-    Config::set_option(PENDING_UPDATE_NOTIFY.to_owned(), String::new());
-    if already_shown {
-        return false;
+    if Config::get_option(PENDING_UPDATE_SHOWN) == raw {
+        return None;
     }
-    let mut it = raw.splitn(2, '|');
-    let version = it.next().unwrap_or("").to_string();
-    let url = it.next().unwrap_or("").to_string();
-    if url.is_empty() || get_version_number(&version) <= get_version_number(crate::VERSION) {
+    let mut it = raw.splitn(3, '|');
+    let version = it.next().unwrap_or("").trim().to_string();
+    let url = it.next().unwrap_or("").trim().to_string();
+    // 旧格式没有时间戳：无法判断新旧，按过期处理
+    let ts: u64 = it
+        .next()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if version.is_empty() || url.is_empty() {
+        return None;
+    }
+    let now = now_secs();
+    if ts == 0 || now == 0 || now.saturating_sub(ts) > PENDING_UPDATE_MAX_AGE_SECS {
+        log::info!(
+            "update: dropping expired pending notification (version={}, age={}s)",
+            version,
+            now.saturating_sub(ts)
+        );
+        return None;
+    }
+    Some((version, url, raw))
+}
+
+/// 把一条"待提示的更新"推给 UI（并记下已提示，避免重复弹窗）。
+///
+/// 返回 false 表示该版本已经不比当前客户端新，调用方不应再弹提示。
+fn push_update_notify(version: &str, url: &str, raw: &str) -> bool {
+    if get_version_number(version) <= get_version_number(crate::VERSION) {
         // 已经不新了（或信息不完整）：丢弃，不打扰用户
         return false;
     }
-    Config::set_option(PENDING_UPDATE_SHOWN.to_owned(), raw);
-    // 本轮信息已经是最新的（服务进程刚查过）：把"上次检查时间"也更新掉，
+    Config::set_option(PENDING_UPDATE_SHOWN.to_owned(), raw.to_owned());
+    // 这条信息来自服务进程的检查结果：把"上次检查时间"也更新掉，
     // 避免周期线程 5 分钟后立刻再查一次、又弹一遍提示。
     mark_update_check_now();
-    log::info!(
-        "update: flushing pending notification for version {}",
-        version
-    );
-    *SOFTWARE_UPDATE_URL.lock().unwrap() = url.clone();
-    *SOFTWARE_UPDATE_VERSION.lock().unwrap() = version;
+    log::info!("update: notifying user of version {}", version);
+    *SOFTWARE_UPDATE_URL.lock().unwrap() = url.to_owned();
+    *SOFTWARE_UPDATE_VERSION.lock().unwrap() = version.to_owned();
     #[cfg(feature = "flutter")]
     {
         let mut m = HashMap::new();
         m.insert("name", "check_software_update_finish");
-        m.insert("url", &url);
+        m.insert("url", url);
         if let Ok(data) = serde_json::to_string(&m) {
             let _ = crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data);
         }
     }
     true
+}
+
+/// UI 进程启动时调用：若有"待提示的更新"，推一条 Flutter 事件把提示弹出来。
+///
+/// 返回 true 表示已接管本轮提示。
+pub fn flush_pending_update_notify() -> bool {
+    match take_pending_update_notify() {
+        Some((version, url, raw)) => push_update_notify(&version, &url, &raw),
+        None => false,
+    }
+}
+
+/// 启动/手动"检查更新"走这里：**先按当前 API 实时查一次**，只有实时检查失败
+/// （离线、api-server 不可达）才回退到"待提示"记录。
+///
+/// 这样即便客户端离线期间 API 又发布了多个版本，用户看到的也永远是最新版本，
+/// 而不是上次检查时残留的旧版本；记录本身也有有效期（见
+/// [`PENDING_UPDATE_MAX_AGE_SECS`]），双保险。
+pub fn check_software_update_preferring_latest() {
+    let pending = take_pending_update_notify();
+    mark_update_check_now();
+    std::thread::spawn(move || match check_custom_update() {
+        Ok(()) => {
+            if pending.is_some() {
+                log::info!("update: fresh check succeeded, dropping pending notification");
+            }
+        }
+        Err(e) => {
+            log::warn!(
+                "update: fresh check failed ({}), falling back to pending notification",
+                e
+            );
+            if let Some((version, url, raw)) = pending {
+                push_update_notify(&version, &url, &raw);
+            }
+        }
+    });
 }
 
 /// 尝试静默下载并安装更新，返回是否已成功把安装交给安装器。

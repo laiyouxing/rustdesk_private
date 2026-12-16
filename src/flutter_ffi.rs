@@ -1765,12 +1765,10 @@ pub fn main_get_last_remote_id() -> String {
 }
 
 pub fn main_get_software_update_url() {
-    // 服务进程曾静默安装失败时会留下一条"待提示"的更新：优先把它弹出来，
-    // 本轮不再重复请求 api-server（避免几秒内弹两次提示）。
-    if crate::common::flush_pending_update_notify() {
-        return;
-    }
-    crate::common::check_software_update();
+    // 先按当前 API 实时查一次最新版；只有实时检查失败才回退到服务进程留下的
+    // "待提示"记录。不能反过来先弹记录——客户端长期未启动时，记录里的版本
+    // 可能已经过期好几个版本，用户会先看到一个"过期的更新"。
+    crate::common::check_software_update_preferring_latest();
 }
 
 // 周期性检查更新的实现已移到 `common::start_periodic_update_check()`：
