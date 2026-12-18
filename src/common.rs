@@ -1726,18 +1726,12 @@ fn update_failed_marker_prefix(marker: &str) -> String {
     format!("{}|failed@", marker)
 }
 
-fn now_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// 记录一次安装失败（带时间戳），用于退避判断。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn mark_update_failed(marker: &str) {
     Config::set_option(
         FORCE_UPDATE_MARKER.to_owned(),
-        format!("{}{}", update_failed_marker_prefix(marker), now_epoch_secs()),
+        format!("{}{}", update_failed_marker_prefix(marker), now_secs()),
     );
 }
 
@@ -1750,7 +1744,7 @@ fn update_in_failed_backoff(marker: &str) -> bool {
     else {
         return false;
     };
-    now_epoch_secs().saturating_sub(ts) < UPDATE_RETRY_BACKOFF_SECS
+    now_secs().saturating_sub(ts) < UPDATE_RETRY_BACKOFF_SECS
 }
 
 /// 「静默更新」跨进程互斥。
@@ -2233,8 +2227,12 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
     let forced_already = Config::get_option(FORCE_UPDATE_MARKER) == marker_now
         || update_in_failed_backoff(&marker_now);
     let same_version_force = force_update && !forced_already;
-    if get_version_number(&latest_version) > get_version_number(crate::VERSION)
-        || same_version_force
+    // 版本更高时同样要尊重失败退避：否则安装失败（被安全软件拦截、安装包被占用）
+    // 后每次检查仍会重新下载并执行安装包，"每次启动下载一遍"的循环依旧存在。
+    let in_backoff = update_in_failed_backoff(&marker_now);
+    if (get_version_number(&latest_version) > get_version_number(crate::VERSION)
+        || same_version_force)
+        && !in_backoff
     {
         // 是否自动静默安装：
         //   - 强制更新：所有客户端都装，**忽略**客户端的「自动更新」开关；
