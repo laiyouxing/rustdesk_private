@@ -121,6 +121,20 @@ fn start_auto_update_check_(rx_msg: Receiver<UpdateMsg>) {
 }
 
 fn check_update(manually: bool) -> ResultType<()> {
+    // 自定义客户端（api-server 下发）的下载/安装统一由
+    // `common::check_software_update` → `try_silent_update` 负责：那条链路带
+    // 跨进程互斥锁、失败退避，并且优先让服务进程（SYSTEM）静默安装，不弹 UAC。
+    //
+    // 旧链路若在自定义客户端上再跑一遍，会**重复下载同一个安装包并直接执行**，
+    // 与服务/UI 的安装互相踩（装坏、来回覆盖），也是 360 等安全软件反复拦截
+    // "下载并执行安装包"的主要原因。这里只保留给非 flutter 的旧版构建。
+    #[cfg(feature = "flutter")]
+    if crate::is_custom_client() {
+        log::debug!(
+            "custom client: update install is handled by common::try_silent_update, skip legacy updater"
+        );
+        return Ok(());
+    }
     #[cfg(target_os = "windows")]
     let update_msi = crate::platform::is_msi_installed()? && !crate::is_custom_client();
     if !(manually || config::Config::get_bool_option(config::keys::OPTION_ALLOW_AUTO_UPDATE)) {

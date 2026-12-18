@@ -1716,6 +1716,43 @@ pub async fn pick_lan_relay(base_relay: &str) -> Option<String> {
 /// "{版本}|{下载地址}"，避免同一版本被反复下载安装形成重启循环。
 const FORCE_UPDATE_MARKER: &str = "force-update-marker";
 
+/// 安装失败后的退避时长：失败一次后 6 小时内不再重试同一个
+/// "{版本}|{下载地址}"，避免一次失败（UAC 被拒、安装包被杀软占用/删除等）
+/// 就把客户端变成"每次启动都重新下载安装包再安装"的循环——这既费流量，
+/// 也让安全软件（如 360）把反复下载并执行安装包的行为判定为可疑而拦截。
+const UPDATE_RETRY_BACKOFF_SECS: u64 = 6 * 60 * 60;
+
+fn update_failed_marker_prefix(marker: &str) -> String {
+    format!("{}|failed@", marker)
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 记录一次安装失败（带时间戳），用于退避判断。
+fn mark_update_failed(marker: &str) {
+    Config::set_option(
+        FORCE_UPDATE_MARKER.to_owned(),
+        format!("{}{}", update_failed_marker_prefix(marker), now_epoch_secs()),
+    );
+}
+
+/// 同一个 "{版本}|{下载地址}" 是否仍处在失败退避窗口内。
+fn update_in_failed_backoff(marker: &str) -> bool {
+    let saved = Config::get_option(FORCE_UPDATE_MARKER);
+    let Some(ts) = saved
+        .strip_prefix(&update_failed_marker_prefix(marker))
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    now_epoch_secs().saturating_sub(ts) < UPDATE_RETRY_BACKOFF_SECS
+}
+
 /// 「静默更新」跨进程互斥。
 ///
 /// UI 进程和服务进程都跑周期检查，可能同时命中同一版本：若不互斥会并发下载、
@@ -2107,9 +2144,10 @@ async fn try_silent_update(
         Ok(_) => true,
         Err(e) => {
             log::warn!("silent update: update_to failed: {}", e);
-            // 安装没成功：撤销防抖标记，下次检查时重试，避免一次失败后
-            // 该版本永久不再尝试。
-            Config::set_option(FORCE_UPDATE_MARKER.to_owned(), String::new());
+            // 安装没成功：**不清空标记**，而是记录失败时间并退避 6 小时。
+            // 原先立刻清空标记，下一次启动会重新下载安装包再安装，形成
+            // "每次启动都更新一遍"的循环，也容易被安全软件反复拦截。
+            mark_update_failed(marker);
             false
         }
     }
@@ -2192,7 +2230,8 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
     // 否则客户端每次启动都会重新下载安装，形成重启循环。管理员换了产物
     // （地址变化）或升了版本号，标记自然失效，可以再次下发。
     let marker_now = format!("{}|{}", latest_version, download_url);
-    let forced_already = Config::get_option(FORCE_UPDATE_MARKER) == marker_now;
+    let forced_already = Config::get_option(FORCE_UPDATE_MARKER) == marker_now
+        || update_in_failed_backoff(&marker_now);
     let same_version_force = force_update && !forced_already;
     if get_version_number(&latest_version) > get_version_number(crate::VERSION)
         || same_version_force
