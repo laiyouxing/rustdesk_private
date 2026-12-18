@@ -765,7 +765,7 @@ impl RendezvousMediator {
             let stream_addr = stream.local_addr()?;
             crate::server::create_tcp_connection(
                 server,
-                Stream::from(stream, stream_addr),
+                Stream::from_peer(stream, stream_addr),
                 addr,
                 true,
                 fla.control_permissions.into_option(),

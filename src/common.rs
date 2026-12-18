@@ -6402,7 +6402,7 @@ pub async fn relay_upgrade_task(
                     if let Some(stream) = tcp_res {
                         stream.set_nodelay(true).ok();
                         let mut guard = direct_stream.lock().await;
-                        *guard = Some(Stream::from(stream, target));
+                        *guard = Some(Stream::from_peer(stream, target));
                         notify.notify_one();
                         log::info!("[NAT穿透] Phase3 TCP 打洞成功: {}, 耗时={:?}",
                             target, started.elapsed());
@@ -6786,7 +6786,7 @@ pub async fn relay_phase3_punch_to_peer(
                     if let Some(stream) = result {
                         log::info!("Phase3(Host) TCP simultaneous open succeeded to {} after {:?}!",
                             tcp_target, started.elapsed());
-                        return Ok(Stream::from(stream, tcp_target));
+                        return Ok(Stream::from_peer(stream, tcp_target));
                     }
                 }
             }
