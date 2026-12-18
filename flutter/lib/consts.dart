@@ -171,6 +171,9 @@ const String kOptionEnableShowTerminalExtraKeys = "enable-show-terminal-extra-ke
 
 // network options
 const String kOptionAllowWebSocket = "allow-websocket";
+const String kOptionEnableObfs = "enable-obfs";
+const String kOptionObfsKey = "obfs-key";
+const String kOptionObfsKeyHidden = "obfs-key-hidden";
 const String kOptionAllowInsecureTLSFallback = "allow-insecure-tls-fallback";
 const String kOptionDisableUdp = "disable-udp";
 const String kOptionEnableFlutterHttpOnRust = "enable-flutter-http-on-rust";

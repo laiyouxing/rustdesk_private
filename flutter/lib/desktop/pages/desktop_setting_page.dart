@@ -1684,6 +1684,28 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                     'Use WebSocket',
                     '${translate('websocket_tip')}\n\n${translate('server-oss-not-support-tip')}',
                     kOptionAllowWebSocket),
+              if (!hideServer || !hideProxy || !hideWebSocket) divider,
+              switchWidget(
+                  Icons.shield_outlined,
+                  'Transport obfuscation',
+                  'obfs-tip',
+                  kOptionEnableObfs),
+              if (bind.mainGetBuildinOption(key: kOptionObfsKeyHidden) != 'Y')
+                listTile(
+                  icon: Icons.vpn_key_outlined,
+                  title: 'Obfuscation key',
+                  onTap: () => changeObfsKey(setState),
+                  trailing: Text(
+                    obfsKeyLabel(),
+                    style: TextStyle(
+                        fontSize: 13,
+                        color: Theme.of(context)
+                            .textTheme
+                            .titleLarge
+                            ?.color
+                            ?.withOpacity(0.5)),
+                  ),
+                ),
               if (!isWeb)
                 futureBuilder(
                   future: bind.mainIsUsingPublicServer(),
@@ -3264,6 +3286,54 @@ void changeSocks5Proxy() async {
       actions: [
         dialogButton('Cancel', onPressed: close, isOutline: true),
         if (!isOptFixed) dialogButton('OK', onPressed: submit),
+      ],
+      onSubmit: submit,
+      onCancel: close,
+    );
+  });
+}
+
+/// 混淆密钥展示：留空表示使用内置默认密钥。
+String obfsKeyLabel() {
+  final v = bind.mainGetOptionSync(key: kOptionObfsKey).trim();
+  return v.isEmpty ? translate('Default') : '******';
+}
+
+/// 传输混淆密钥设置。留空 = 内置默认密钥；两端（及服务器）必须一致。
+void changeObfsKey(StateSetter setState) async {
+  final cur = await bind.mainGetOption(key: kOptionObfsKey);
+  final controller = TextEditingController(text: cur);
+  RxBool obscure = true.obs;
+  gFFI.dialogManager.show((dialogSetState, close, context) {
+    submit() async {
+      await bind.mainSetOption(
+          key: kOptionObfsKey, value: controller.text.trim());
+      close();
+      setState(() {});
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate('Obfuscation key')),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(minWidth: 500),
+        child: Obx(() => TextField(
+              obscureText: obscure.value,
+              controller: controller,
+              autofocus: true,
+              decoration: InputDecoration(
+                helperText: translate('obfs-key-tip'),
+                helperMaxLines: 3,
+                suffixIcon: IconButton(
+                    onPressed: () => obscure.value = !obscure.value,
+                    icon: Icon(obscure.value
+                        ? Icons.visibility_off
+                        : Icons.visibility)),
+              ),
+            ).workaroundFreezeLinuxMint()),
+      ),
+      actions: [
+        dialogButton('Cancel', onPressed: close, isOutline: true),
+        dialogButton('OK', onPressed: submit),
       ],
       onSubmit: submit,
       onCancel: close,
