@@ -5667,6 +5667,186 @@ pub async fn punch_ipv6_direct(
     )
 }
 
+/// Phase3 直连通道"后台稳定观察期"时长：KCP 握手成功只是说明双方能互相
+/// 发包，不代表 NAT 映射/KCP 配对/双向路径稳定；必须在后台持续心跳验证
+/// 满 30s 才允许前台会话从 relay 切到这条直连流。
+const PUNCH_SOAK_DURATION: Duration = Duration::from_secs(30);
+const PUNCH_SOAK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+/// 观察期内多久收不到对端任何帧就判定通道不稳定（KCP 会重传，10s 足够宽）。
+const PUNCH_SOAK_SILENCE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 本地观察满 30s 发 READY 后，等对端也观察满 30s 并发回 READY 的上限。
+const PUNCH_SOAK_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const PUNCH_SOAK_PING: &[u8] = b"RD-PHASE3-SOAK-PING-v1";
+const PUNCH_SOAK_PONG: &[u8] = b"RD-PHASE3-SOAK-PONG-v1";
+const PUNCH_SOAK_READY: &[u8] = b"RD-PHASE3-SOAK-READY-v1";
+
+/// 在尚未用于业务数据的 Phase3 新流上做后台稳定观察（不阻塞前台 relay）。
+///
+/// 两端对称执行：
+///   1. 每 1s 发 PING，收到 PING 回 PONG；收到任一对端帧刷新 last_rx。
+///   2. 连续观察满 30s 且期间未超时/断开，发送 READY 并停止再发任何帧。
+///   3. 收到对端 READY 后本函数才返回，随后调用方把流交给 io_loop/连接换流。
+///
+/// 发送 READY 后不再发 PING/PONG（也不再回复对端 READY 之前发出的 PING），
+/// 保证 READY 是两端在探测阶段发出的最后一帧：对端读到 READY 立即停止
+/// 使用探测逻辑，不会把在途探测帧当成换流后的业务数据。
+async fn verify_direct_stream_stable(
+    stream: &mut Stream,
+    cancel: Option<&hbb_common::tokio_util::sync::CancellationToken>,
+    stage_tx: Option<&std::sync::mpsc::Sender<String>>,
+) -> ResultType<()> {
+    let started = std::time::Instant::now();
+    let mut next_ping = started;
+    let mut last_rx = started;
+    let mut ready_sent_at: Option<std::time::Instant> = None;
+    let mut peer_ready = false;
+    let mut tx_frames: u64 = 0;
+    let mut rx_frames: u64 = 0;
+    let mut last_progress_log = started;
+
+    loop {
+        if cancel.map_or(false, |c| c.is_cancelled()) {
+            bail!("direct stream stability check cancelled");
+        }
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(started);
+
+        if ready_sent_at.is_none() && elapsed >= PUNCH_SOAK_DURATION {
+            stream
+                .send_bytes(Bytes::from_static(PUNCH_SOAK_READY))
+                .await
+                .map_err(|e| anyhow!("send stability READY failed: {}", e))?;
+            ready_sent_at = Some(now);
+            tx_frames += 1;
+            log::info!(
+                "Phase3: direct stream stayed reachable for {:?} (tx={}, rx={}), sent READY and waiting peer",
+                elapsed,
+                tx_frames,
+                rx_frames
+            );
+            if let Some(tx) = stage_tx {
+                let _ = tx.send(format!(
+                    "打洞通道已稳定 {}s，等待对端确认后切流",
+                    elapsed.as_secs()
+                ));
+            }
+        }
+
+        if ready_sent_at.is_some() && peer_ready {
+            log::info!(
+                "Phase3: direct stream stability verified after {:?} (tx={}, rx={})",
+                elapsed,
+                tx_frames,
+                rx_frames
+            );
+            return Ok(());
+        }
+
+        if let Some(t) = ready_sent_at {
+            if now.duration_since(t) >= PUNCH_SOAK_READY_TIMEOUT {
+                bail!(
+                    "peer did not confirm stable direct stream within {:?}",
+                    PUNCH_SOAK_READY_TIMEOUT
+                );
+            }
+        } else if !peer_ready && now.duration_since(last_rx) >= PUNCH_SOAK_SILENCE_TIMEOUT {
+            bail!(
+                "no frame from peer for {:?} during direct stream stability check",
+                PUNCH_SOAK_SILENCE_TIMEOUT
+            );
+        }
+
+        if ready_sent_at.is_none() && now >= next_ping {
+            stream
+                .send_bytes(Bytes::from_static(PUNCH_SOAK_PING))
+                .await
+                .map_err(|e| anyhow!("send stability PING failed: {}", e))?;
+            next_ping = now + PUNCH_SOAK_HEARTBEAT_INTERVAL;
+            tx_frames += 1;
+        }
+
+        if ready_sent_at.is_none() && now.duration_since(last_progress_log) >= Duration::from_secs(5) {
+            last_progress_log = now;
+            let secs = elapsed.as_secs().min(PUNCH_SOAK_DURATION.as_secs());
+            log::info!(
+                "Phase3: direct stream stability check {}/{}s (tx={}, rx={}, peer_ready={})",
+                secs,
+                PUNCH_SOAK_DURATION.as_secs(),
+                tx_frames,
+                rx_frames,
+                peer_ready
+            );
+            if let Some(tx) = stage_tx {
+                let _ = tx.send(format!(
+                    "打洞通道后台稳定性验证 {}s/{}s",
+                    secs,
+                    PUNCH_SOAK_DURATION.as_secs()
+                ));
+            }
+        }
+
+        // 200ms 轮询一次读，保证定时发送/超时检查足够及时（探测阶段每秒仅 1 帧）。
+        match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+            Ok(Some(Ok(frame))) => {
+                let data = frame.as_ref();
+                if ready_sent_at.is_some() {
+                    // READY 已发出：不再回复 PING/PONG，只等对端 READY。
+                    if data == PUNCH_SOAK_READY {
+                        last_rx = std::time::Instant::now();
+                        rx_frames += 1;
+                        if !peer_ready {
+                            log::info!(
+                                "Phase3: received peer stability READY (rx={}); switching once both ready",
+                                rx_frames
+                            );
+                        }
+                        peer_ready = true;
+                    } else if data == PUNCH_SOAK_PING || data == PUNCH_SOAK_PONG {
+                        // 对端在收到我们 READY 之前发出的在途探测帧，忽略且不回包。
+                        last_rx = std::time::Instant::now();
+                        rx_frames += 1;
+                    } else {
+                        bail!(
+                            "unexpected data during direct stream stability check ({} bytes)",
+                            data.len()
+                        );
+                    }
+                } else if data == PUNCH_SOAK_PING {
+                    last_rx = std::time::Instant::now();
+                    rx_frames += 1;
+                    stream
+                        .send_bytes(Bytes::from_static(PUNCH_SOAK_PONG))
+                        .await
+                        .map_err(|e| anyhow!("send stability PONG failed: {}", e))?;
+                    tx_frames += 1;
+                } else if data == PUNCH_SOAK_PONG {
+                    last_rx = std::time::Instant::now();
+                    rx_frames += 1;
+                } else if data == PUNCH_SOAK_READY {
+                    last_rx = std::time::Instant::now();
+                    rx_frames += 1;
+                    if !peer_ready {
+                        log::info!("Phase3: peer completed stability check early; waiting own 30s window");
+                    }
+                    peer_ready = true;
+                } else {
+                    bail!(
+                        "unexpected data during direct stream stability check ({} bytes)",
+                        data.len()
+                    );
+                }
+            }
+            Ok(Some(Err(e))) => {
+                bail!("direct stream read error during stability check: {}", e);
+            }
+            Ok(None) => {
+                bail!("direct stream closed during stability check");
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 /// Returns true if punch succeeded, false otherwise.
 ///
 /// Merged with Phase 3: after STUN, sends our address out through
@@ -6322,27 +6502,53 @@ pub async fn relay_upgrade_task(
                 let sock = socket_v4.clone();
                 let remain_ms = TOTAL_BUDGET.saturating_sub(started.elapsed()).as_millis() as u64;
                 let round_ms = PUNCH_ROUND_MS.min(remain_ms.max(500));
-                if let Some((kcp, stream)) =
+                if let Some((kcp, mut stream)) =
                     punch_target_sustained(&sock, *target, round_ms, prefer_connect, Some(*target), &peer_id)
                         .await
                 {
-                    if let Ok(mut h) = kcp_handle.lock() {
-                        *h = Some(kcp);
-                    }
-                    let mut guard = direct_stream.lock().await;
-                    *guard = Some(stream);
-                    notify.notify_one();
                     let kind = if *target == exact {
                         "exact"
                     } else {
                         "predicted"
                     };
                     log::info!(
-                        "[NAT穿透] Phase3 KCP 打洞成功({} {}), 耗时={:?}",
+                        "[NAT穿透] Phase3 KCP 握手成功({} {}), 进入后台 30s 稳定性验证，耗时={:?}",
                         kind,
                         target,
                         started.elapsed()
                     );
+                    let _ = stage_tx.send(format!(
+                        "阶段A：KCP({} {}) 握手成功，后台稳定性验证 0s/30s",
+                        kind, target
+                    ));
+                    if let Err(e) =
+                        verify_direct_stream_stable(&mut stream, Some(&cancel), Some(&stage_tx)).await
+                    {
+                        log::warn!(
+                            "[NAT穿透] Phase3 KCP({} {}) 稳定性验证失败：{}，保持中继",
+                            kind, target, e
+                        );
+                        let _ = stage_tx.send(format!(
+                            "打洞通道稳定性验证失败（{}），继续使用中继", e
+                        ));
+                        // punch_target_sustained 已上报过 direct-ok，这里必须告知
+                        // 服务端实际回退中继，否则可能被判成未登记会话。
+                        report_relay_fallback(&Config::get_id(), &peer_id).await;
+                        return false;
+                    }
+                    if let Ok(mut h) = kcp_handle.lock() {
+                        *h = Some(kcp);
+                    }
+                    let mut guard = direct_stream.lock().await;
+                    *guard = Some(stream);
+                    notify.notify_one();
+                    log::info!(
+                        "[NAT穿透] Phase3 KCP({} {}) 稳定 30s 后切换到直连，耗时={:?}",
+                        kind,
+                        target,
+                        started.elapsed()
+                    );
+                    let _ = stage_tx.send("打洞通道稳定 30s，切换到直连".to_owned());
                     return true;
                 }
             }
@@ -6404,10 +6610,33 @@ pub async fn relay_upgrade_task(
                     let remain_ms =
                         TOTAL_BUDGET.saturating_sub(started.elapsed()).as_millis() as u64;
                     let round_ms = PUNCH_ROUND_MS.min(remain_ms.max(500));
-                    if let Some((kcp, stream)) =
+                    if let Some((kcp, mut stream)) =
                         punch_target_sustained(&sock, target, round_ms, prefer_connect, Some(target), &peer_id)
                             .await
                     {
+                        log::info!(
+                            "[NAT穿透] Phase3 KCP 握手成功(offset {} -> {}), 进入后台 30s 稳定性验证，耗时={:?}",
+                            offset,
+                            target,
+                            started.elapsed()
+                        );
+                        let _ = stage_tx.send(format!(
+                            "阶段B：KCP(offset {} -> {}) 握手成功，后台稳定性验证 0s/30s",
+                            offset, target
+                        ));
+                        if let Err(e) =
+                            verify_direct_stream_stable(&mut stream, Some(&cancel), Some(&stage_tx)).await
+                        {
+                            log::warn!(
+                                "[NAT穿透] Phase3 KCP(offset {} -> {}) 稳定性验证失败：{}，保持中继",
+                                offset, target, e
+                            );
+                            let _ = stage_tx.send(format!(
+                                "打洞通道稳定性验证失败（{}），继续使用中继", e
+                            ));
+                            report_relay_fallback(&Config::get_id(), &peer_id).await;
+                            return false;
+                        }
                         if let Ok(mut h) = kcp_handle.lock() {
                             *h = Some(kcp);
                         }
@@ -6415,11 +6644,12 @@ pub async fn relay_upgrade_task(
                         *guard = Some(stream);
                         notify.notify_one();
                         log::info!(
-                            "[NAT穿透] Phase3 KCP 打洞成功(offset {} -> {}), 耗时={:?}",
+                            "[NAT穿透] Phase3 KCP(offset {} -> {}) 稳定 30s 后切换到直连，耗时={:?}",
                             offset,
                             target,
                             started.elapsed()
                         );
+                        let _ = stage_tx.send("打洞通道稳定 30s，切换到直连".to_owned());
                         return true;
                     }
                 }
@@ -6513,11 +6743,28 @@ pub async fn relay_upgrade_task(
                     };
                     if let Some(stream) = tcp_res {
                         stream.set_nodelay(true).ok();
+                        let mut stream = Stream::from_peer(stream, target);
+                        let _ = stage_tx.send(format!(
+                            "阶段C：TCP({}) 握手成功，后台稳定性验证 0s/30s", target
+                        ));
+                        if let Err(e) =
+                            verify_direct_stream_stable(&mut stream, Some(&cancel), Some(&stage_tx)).await
+                        {
+                            log::warn!(
+                                "[NAT穿透] Phase3 TCP({}) 稳定性验证失败：{}，保持中继",
+                                target, e
+                            );
+                            let _ = stage_tx.send(format!(
+                                "TCP 打洞通道稳定性验证失败（{}），继续使用中继", e
+                            ));
+                            return false;
+                        }
                         let mut guard = direct_stream.lock().await;
-                        *guard = Some(Stream::from_peer(stream, target));
+                        *guard = Some(stream);
                         notify.notify_one();
-                        log::info!("[NAT穿透] Phase3 TCP 打洞成功: {}, 耗时={:?}",
+                        log::info!("[NAT穿透] Phase3 TCP({}) 稳定 30s 后切换到直连, 耗时={:?}",
                             target, started.elapsed());
+                        let _ = stage_tx.send("打洞通道稳定 30s，切换到直连".to_owned());
                         return true;
                     }
                 }
@@ -6749,20 +6996,34 @@ pub async fn relay_phase3_punch_to_peer(
                 // 丢弃；共享 socket 也不允许 connect（多对端场景）。
                 let remain_ms = MAX_TIME.saturating_sub(started.elapsed()).as_millis() as u64;
                 let round_ms = PUNCH_ROUND_MS.min(remain_ms.max(500));
-                if let Some((kcp, stream)) =
+                if let Some((kcp, mut stream)) =
                     punch_target_sustained(&socket, *target, round_ms, prefer_connect, Some(*target), &peer_id)
                         .await
                 {
-                    if let Ok(mut h) = kcp_handle.lock() {
-                        *h = Some(kcp);
-                    }
                     let kind = if *target == exact {
                         "exact"
                     } else {
                         "predicted"
                     };
                     log::info!(
-                        "Phase3(Host) KCP punch to {} {} succeeded after {:?}",
+                        "Phase3(Host) KCP punch to {} {} handshake succeeded after {:?}; verifying stability for 30s",
+                        kind,
+                        target,
+                        started.elapsed()
+                    );
+                    if let Err(e) = verify_direct_stream_stable(&mut stream, None, None).await {
+                        log::warn!(
+                            "Phase3(Host) KCP punch to {} {} stability check failed: {}, staying on relay",
+                            kind, target, e
+                        );
+                        report_relay_fallback(&Config::get_id(), &peer_id).await;
+                        bail!("Phase3(Host) direct stream unstable: {}", e);
+                    }
+                    if let Ok(mut h) = kcp_handle.lock() {
+                        *h = Some(kcp);
+                    }
+                    log::info!(
+                        "Phase3(Host) KCP punch to {} {} stable for 30s, switching to direct after {:?}",
                         kind,
                         target,
                         started.elapsed()
@@ -6815,14 +7076,28 @@ pub async fn relay_phase3_punch_to_peer(
                 let sock = socket.clone();
                 let remain_ms = MAX_TIME.saturating_sub(started.elapsed()).as_millis() as u64;
                 let round_ms = PUNCH_ROUND_MS.min(remain_ms.max(500));
-                if let Some((kcp, stream)) =
+                if let Some((kcp, mut stream)) =
                     punch_target_sustained(&sock, target, round_ms, prefer_connect, Some(target), &peer_id).await
                 {
+                    log::info!(
+                        "Phase3(Host) KCP punch to {} (offset {}) handshake succeeded after {:?}; verifying stability for 30s",
+                        target, offset, started.elapsed()
+                    );
+                    if let Err(e) = verify_direct_stream_stable(&mut stream, None, None).await {
+                        log::warn!(
+                            "Phase3(Host) KCP punch to {} (offset {}) stability check failed: {}, staying on relay",
+                            target, offset, e
+                        );
+                        report_relay_fallback(&Config::get_id(), &peer_id).await;
+                        bail!("Phase3(Host) direct stream unstable: {}", e);
+                    }
                     if let Ok(mut h) = kcp_handle.lock() {
                         *h = Some(kcp);
                     }
-                    log::info!("Phase3(Host) KCP punch to {} (offset {}) succeeded after {:?}",
-                        target, offset, started.elapsed());
+                    log::info!(
+                        "Phase3(Host) KCP punch to {} (offset {}) stable for 30s, switching to direct after {:?}",
+                        target, offset, started.elapsed()
+                    );
                     return Ok(stream);
                 }
             }
@@ -6896,9 +7171,23 @@ pub async fn relay_phase3_punch_to_peer(
                         }
                     };
                     if let Some(stream) = result {
-                        log::info!("Phase3(Host) TCP simultaneous open succeeded to {} after {:?}!",
-                            tcp_target, started.elapsed());
-                        return Ok(Stream::from_peer(stream, tcp_target));
+                        let mut stream = Stream::from_peer(stream, tcp_target);
+                        log::info!(
+                            "Phase3(Host) TCP simultaneous open to {} handshake succeeded after {:?}; verifying stability for 30s",
+                            tcp_target, started.elapsed()
+                        );
+                        if let Err(e) = verify_direct_stream_stable(&mut stream, None, None).await {
+                            log::warn!(
+                                "Phase3(Host) TCP stream to {} stability check failed: {}, staying on relay",
+                                tcp_target, e
+                            );
+                            bail!("Phase3(Host) direct TCP stream unstable: {}", e);
+                        }
+                        log::info!(
+                            "Phase3(Host) TCP stream to {} stable for 30s, switching to direct after {:?}",
+                            tcp_target, started.elapsed()
+                        );
+                        return Ok(stream);
                     }
                 }
             }

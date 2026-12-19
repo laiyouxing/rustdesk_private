@@ -2860,6 +2860,15 @@ pub fn main_get_common(key: String) -> String {
             None => "",
         }
         .to_string();
+    } else if key == "has-password-authed-remote-connection" {
+        let has = crate::server::AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| {
+                c.conn_type == crate::server::AuthConnType::Remote && c.password_authed
+            });
+        return has.to_string();
     } else if key == "has-gnome-shortcuts-inhibitor-permission" {
         #[cfg(target_os = "linux")]
         return crate::platform::linux::has_gnome_shortcuts_inhibitor_permission().to_string();

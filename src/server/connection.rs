@@ -6068,6 +6068,7 @@ pub struct AuthedConn {
     pub session_key: SessionKey,
     pub sender: mpsc::UnboundedSender<Data>,
     pub printer: bool,
+    pub password_authed: bool,
 }
 
 mod raii {
@@ -6111,6 +6112,7 @@ mod raii {
                 session_key,
                 sender,
                 printer,
+                password_authed: !lr.password.is_empty(),
             });
             Self::check_wake_lock();
             use std::sync::Once;
