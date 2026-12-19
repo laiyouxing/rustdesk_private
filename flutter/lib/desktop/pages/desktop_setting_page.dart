@@ -2415,6 +2415,9 @@ class _AboutState extends State<_About> {
 
   void _checkForUpdates() {
     setState(() => _checkingUpdate = true);
+    // 标记本轮是"手动检查"：Rust 侧只查询版本并回报结果，不在检查过程中
+    // 下载/安装（否则 25MB 下载会让按钮干等，用户看到的是"检查超时"）。
+    bind.mainSetEnv(key: 'RUSTDESK_MANUAL_UPDATE_CHECK', value: '1');
     // 触发一次真实的版本检查（走 api-server 的 /api/version/latest）
     bind.mainGetSoftwareUpdateUrl();
     // 服务端/网络异常时不会回事件，超时兜底，避免按钮一直转圈
@@ -2434,7 +2437,16 @@ class _AboutState extends State<_About> {
     if (!mounted || !_checkingUpdate) return;
     _updateCheckTimeout?.cancel();
     final url = evt['url'] is String ? evt['url'] as String : '';
+    final error = evt['error'] is String ? evt['error'] as String : '';
     setState(() => _checkingUpdate = false);
+    if (error.isNotEmpty) {
+      _showUpdateResultDialog(
+        title: '检查更新',
+        content: '检查更新失败：$error',
+        url: '',
+      );
+      return;
+    }
     if (url.isNotEmpty) {
       _showUpdateResultDialog(
         title: '发现新版本',

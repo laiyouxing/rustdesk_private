@@ -1987,11 +1987,87 @@ pub fn check_software_update_preferring_latest() {
                 "update: fresh check failed ({}), falling back to pending notification",
                 e
             );
-            if let Some((version, url, raw)) = pending {
-                push_update_notify(&version, &url, &raw);
+            let pushed = {
+                #[cfg(feature = "flutter")]
+                {
+                    push_update_event("", &e.to_string())
+                }
+                #[cfg(not(feature = "flutter"))]
+                {
+                    let _ = e;
+                    false
+                }
+            };
+            // 事件已把失败原因送到 UI（设置页会直接提示"检查更新失败"，
+            // 不再干等 15s 超时）时，就不再弹旧的"待提示"记录，避免两套弹窗叠加。
+            if !pushed {
+                if let Some((version, url, raw)) = pending {
+                    push_update_notify(&version, &url, &raw);
+                }
             }
         }
     });
+}
+
+/// 向主 UI 推送一次"检查更新结束"事件。
+///
+/// - `url` 非空：发现新版本，UI 显示更新入口；
+/// - `url` 为空且 `error` 为空：已是最新版本；
+/// - `error` 非空：检查失败（网络/证书/服务端），UI 直接显示失败原因。
+///
+/// 返回 false 表示当前进程没有 UI 事件通道（例如 --service 进程）。
+#[cfg(feature = "flutter")]
+fn push_update_event(url: &str, error: &str) -> bool {
+    let mut m = std::collections::HashMap::new();
+    m.insert("name", "check_software_update_finish");
+    m.insert("url", url);
+    if !error.is_empty() {
+        m.insert("error", error);
+    }
+    match serde_json::to_string(&m) {
+        Ok(data) => crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data).is_some(),
+        Err(e) => {
+            log::warn!("update: serialize event failed: {}", e);
+            false
+        }
+    }
+}
+
+/// 读取并清除"本轮检查来自设置页的手动检查"标记。
+///
+/// 标记由 UI 通过 `main_set_env` 在调用检查前写入（进程内环境变量，不落盘），
+/// 手动检查只报告结果、不在检查过程中下载安装。
+fn take_manual_update_check_flag() -> bool {
+    const KEY: &str = "RUSTDESK_MANUAL_UPDATE_CHECK";
+    let flag = std::env::var(KEY).map(|v| v == "1").unwrap_or(false);
+    if flag {
+        std::env::remove_var(KEY);
+    }
+    flag
+}
+
+/// 当前客户端是否为 MSI 安装（非 Windows 恒为 false）。
+#[cfg(target_os = "windows")]
+fn installer_is_msi_installed() -> bool {
+    crate::platform::is_msi_installed().unwrap_or(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn installer_is_msi_installed() -> bool {
+    false
+}
+
+/// 下发的安装包类型是否与当前安装方式匹配。
+///
+/// MSI 安装的机器只接受 .msi，exe（便携/NSIS）安装的机器只接受 .exe；
+/// 交叉安装会留下两套安装（两套卸载项、两个托盘图标），并且会被安全软件反复拦截。
+fn installer_type_matches(download_url: &str) -> bool {
+    let url_is_msi = download_url
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .ends_with(".msi");
+    url_is_msi == installer_is_msi_installed()
 }
 
 /// 尝试静默下载并安装更新，返回是否已成功把安装交给安装器。
@@ -2214,25 +2290,32 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
     } else {
         primary_url.clone()
     };
-    // 「强制更新」的触发条件：新版本更高，或**版本相同但管理员要求强制重装**。
-    //
-    // 后者是实际需求：同一个版本号可能被重新构建多次（修 bug 后重打包，版本号
-    // 不变），此时 `latest > current` 不成立，强制更新永远不会触发——表现为
-    // "后台勾了强制更新但客户端没反应"。
-    //
-    // 防抖：安装前记录 "{版本}|{下载地址}" 标记，装完后同一对不再重复执行，
-    // 否则客户端每次启动都会重新下载安装，形成重启循环。管理员换了产物
-    // （地址变化）或升了版本号，标记自然失效，可以再次下发。
+    // 安装标记："{版本}|{下载地址}"。现在只用于两件事：
+    //   1) 失败退避（记录 failed@ 时间，6 小时内不再重试）；
+    //   2) 安装包类型不匹配时"只提示一次"。
+    // 不再用于"同版本强制重装"——那正是反复更新的来源。
     let marker_now = format!("{}|{}", latest_version, download_url);
-    let forced_already = Config::get_option(FORCE_UPDATE_MARKER) == marker_now
-        || update_in_failed_backoff(&marker_now);
-    let same_version_force = force_update && !forced_already;
-    // 版本更高时同样要尊重失败退避：否则安装失败（被安全软件拦截、安装包被占用）
-    // 后每次检查仍会重新下载并执行安装包，"每次启动下载一遍"的循环依旧存在。
+    // 只按版本号触发：**同版本一律不再重装**。
+    //
+    // 曾经用 `{版本}|{下载地址}` 标记 + force 支持"同版本强制重装"，实际运行中
+    // 是反复更新的主要来源：管理员换了产物（exe 换 msi、换镜像地址）标记就失效，
+    // 于是同一个 1.8.24 被一遍遍下载安装；被 360 拦截时还会每次启动重来。
+    // 现在只认 `latest > current`，装完版本号一致自然不再触发。
     let in_backoff = update_in_failed_backoff(&marker_now);
-    if (get_version_number(&latest_version) > get_version_number(crate::VERSION)
-        || same_version_force)
+    // 手动"检查更新"（设置-关于）只报告结果，不在检查过程中下载安装：
+    // 否则 UI 只能靠 15s 超时兜底，用户看到的是"检查超时"。
+    let manual = take_manual_update_check_flag();
+    // 安装包类型必须与当前安装方式一致：MSI 安装的机器只接受 .msi，
+    // exe（便携/NSIS）安装的机器只接受 .exe。交叉安装会在机器上留下两套
+    // 安装（两套卸载项、两个图标），也会被 360 反复拦截，所以宁可不装。
+    let installer_matches = installer_type_matches(&download_url);
+    // 类型不匹配时只提示一次（标记复用 update marker）：否则这类机器每次启动
+    // 都会弹"发现新版本"却永远装不上，表现为"同一版本反复提示更新"。
+    let mismatch_prompted = !installer_matches
+        && Config::get_option(FORCE_UPDATE_MARKER) == marker_now;
+    if get_version_number(&latest_version) > get_version_number(crate::VERSION)
         && !in_backoff
+        && !mismatch_prompted
     {
         // 是否自动静默安装：
         //   - 强制更新：所有客户端都装，**忽略**客户端的「自动更新」开关；
@@ -2248,15 +2331,22 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
             hbb_common::config::keys::OPTION_ALLOW_AUTO_UPDATE,
             &Config::get_option(hbb_common::config::keys::OPTION_ALLOW_AUTO_UPDATE),
         );
+        if !installer_matches {
+            log::warn!(
+                "update: installer type mismatch (url={}, msi_installed={}), skip auto install",
+                download_url,
+                installer_is_msi_installed()
+            );
+        }
         let mut auto_installed = false;
-        if force_update || (auto_update_enabled && !is_service) {
+        if !manual && installer_matches && (force_update || (auto_update_enabled && !is_service)) {
             log::info!(
-                "Update to version {} from {} (force={}, auto_update={}, same_version={}, service={})",
+                "Update to version {} from {} (force={}, auto_update={}, manual={}, service={})",
                 latest_version,
                 download_url,
                 force_update,
                 auto_update_enabled,
-                same_version_force,
+                manual,
                 is_service
             );
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2265,6 +2355,16 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
                     try_silent_update(&client, &download_url, &fallback_url, &marker_now).await;
             }
         }
+        // 无论是否自动安装，都先回一次"检查完成"事件：
+        // 设置页的"检查更新"按钮不能等下载+安装（可能要几十秒）才拿到结果，
+        // 否则用户只会看到 15s 兜底的"检查超时"。
+        //
+        // 注意：`push_global_event` 在**没有 UI 的进程**（--service）里返回 None
+        // （事件通道不存在），此时落一条"待提示"，等 UI 进程起来再弹。
+        #[cfg(feature = "flutter")]
+        let notified = push_update_event(&download_url, "");
+        #[cfg(not(feature = "flutter"))]
+        let notified = false;
         if !auto_installed {
             if is_service && !force_update {
                 // 服务进程读不到用户的自动更新开关：普通更新交给 UI 进程处理，
@@ -2272,33 +2372,13 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
                 log::debug!(
                     "update: non-forced update in service process, left to the UI process"
                 );
-            } else {
-                // 未勾选自动更新、或自动安装失败（下载/安装出错）：仍然通知用户，
-                // 避免静默失败后完全无感知。
-                //
-                // 注意：`push_global_event` 在**没有 UI 的进程**（--service）里返回
-                // None（事件通道不存在），原来那种写法在服务进程里等于什么也没做。
-                // 因此没推成功时落一条"待提示"，等 UI 进程起来再弹。
-                #[cfg(feature = "flutter")]
-                let notified = {
-                    let mut m = std::collections::HashMap::new();
-                    m.insert("name", "check_software_update_finish");
-                    m.insert("url", &download_url);
-                    match serde_json::to_string(&m) {
-                        Ok(data) => {
-                            crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data)
-                                .is_some()
-                        }
-                        Err(_) => false,
-                    }
-                };
-                // 非 flutter 构建没有事件通道，直接走"待提示"
-                #[cfg(not(feature = "flutter"))]
-                let notified = false;
-                if !notified {
-                    set_pending_update_notify(&latest_version, &download_url);
-                }
+            } else if !notified {
+                set_pending_update_notify(&latest_version, &download_url);
             }
+        }
+        if !installer_matches {
+            // 记下"该版本已提示过"，下次检查走 else 分支，不再重复弹窗。
+            Config::set_option(FORCE_UPDATE_MARKER.into(), marker_now.clone());
         }
         *SOFTWARE_UPDATE_URL.lock().unwrap() = download_url;
         *SOFTWARE_UPDATE_VERSION.lock().unwrap() = latest_version;
@@ -2309,12 +2389,7 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
         // 结束信号，否则用户点了按钮只能靠超时才知道结果。
         #[cfg(feature = "flutter")]
         {
-            let mut m = std::collections::HashMap::new();
-            m.insert("name", "check_software_update_finish");
-            m.insert("url", "");
-            if let Ok(data) = serde_json::to_string(&m) {
-                let _ = crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data);
-            }
+            push_update_event("", "");
         }
     }
     Ok(())
