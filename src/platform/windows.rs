@@ -610,6 +610,9 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
+    // 更新后自愈：更新进程拉起客户端失败时会写 update-relaunch.pending，
+    // 服务每 5 秒重试一次，直到客户端进程真的存在。
+    let mut last_relaunch_check = Instant::now();
     loop {
         let sids: Vec<_> = get_available_sessions(false)
             .iter()
@@ -623,6 +626,17 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
                 if count == 0 {
                     h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+                }
+            }
+        }
+        if last_relaunch_check.elapsed() >= Duration::from_secs(5) {
+            last_relaunch_check = Instant::now();
+            if crate::platform::has_update_relaunch_pending() {
+                if crate::platform::is_client_running() {
+                    crate::platform::clear_update_relaunch_pending();
+                } else {
+                    log::info!("update relaunch pending, retrying client launch");
+                    crate::platform::launch_client_after_update();
                 }
             }
         }
@@ -3300,6 +3314,14 @@ taskkill /F /IM {exe_name}{filter}
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
+            // 兜底：恢复动作全做完后再确认进程确实起来了。
+            // 安全软件拦截时 run_exe_in_session/run_exe_direct 会返回成功但进程被立刻结束，
+            // 这是"更新完没启动"最常见的原因；这里再补拉一次，失败则留待服务循环重试。
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if !crate::platform::is_client_running() {
+                log::warn!("update_me: no client process after restore, fallback launch");
+                crate::platform::launch_client_after_update();
+            }
         }),
     };
 
@@ -3480,6 +3502,13 @@ pub fn update_to(file: &str) -> ResultType<()> {
         if let Err(e) = update_me_msi(file, true) {
             bail!("Failed to run the update msi: {}", e);
         }
+        // msi 的 LaunchAppTray 在部分场景不会执行（自定义客户端 outgoing 连接类型、
+        // 非交互会话、被安全软件拦截等），这里确认进程是否真的起来了，没起来就补拉。
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if !is_client_running() {
+            log::warn!("msi update finished but no client process, launching...");
+            launch_client_after_update();
+        }
     } else {
         // unreachable!()
         bail!("Unsupported update file format: {}", file);
@@ -3528,11 +3557,11 @@ fn update_me_msi_impl(msi: &str, quiet: bool, launch_tray: bool) -> ResultType<(
 /// 服务（Session 0）静默安装 msi 后，在用户会话启动客户端托盘。
 /// msi 静默安装（/qn）时 LaunchApp 因 UILevel=2 不执行；
 /// LaunchAppTray 即使启动也会在服务会话（用户桌面不可见）。
-pub fn launch_client_after_update() {
+pub fn launch_client_after_update() -> bool {
     let (_, _, _, exe) = get_install_info();
     if !std::path::Path::new(&exe).exists() {
         log::error!("launch_client_after_update: exe not found: {}", exe);
-        return;
+        return false;
     }
     // 优先 active console session，其次第一个非 0 会话
     let mut session_id = get_current_session_id(false);
@@ -3545,16 +3574,81 @@ pub fn launch_client_after_update() {
     }
     if session_id == 0 {
         log::error!("launch_client_after_update: no user session found");
-        return;
+        mark_update_relaunch_pending();
+        return false;
     }
-    match run_exe_in_session(&exe, vec!["--tray"], session_id, true) {
-        Ok(_) => log::info!("Client launched in session {} after update", session_id),
-        Err(e) => log::error!(
-            "Failed to launch client in session {}: {}",
-            session_id,
-            e
-        ),
+    for attempt in 1..=3 {
+        match run_exe_in_session(&exe, vec!["--tray"], session_id, true) {
+            Ok(_) => {
+                // 启动命令成功不等于进程真的活着（安全软件可能立刻结束它），
+                // 等一下再确认；否则会出现"安装成功但界面没起来"。
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if is_client_running() {
+                    log::info!("Client launched in session {} after update", session_id);
+                    clear_update_relaunch_pending();
+                    return true;
+                }
+                log::warn!(
+                    "client launch attempt {} returned Ok but no process found",
+                    attempt
+                );
+            }
+            Err(e) => log::error!(
+                "Failed to launch client in session {} (attempt {}): {}",
+                session_id,
+                attempt,
+                e
+            ),
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
     }
+    // 三次都没起来：留标记，由服务循环继续重试（见 run_service）。
+    mark_update_relaunch_pending();
+    write_update_result(&exe, None, false);
+    false
+}
+
+fn update_relaunch_marker_path() -> Option<std::path::PathBuf> {
+    let (install_dir, _, _, _) = get_install_info();
+    if install_dir.is_empty() {
+        return None;
+    }
+    Some(std::path::Path::new(&install_dir).join("update-relaunch.pending"))
+}
+
+fn mark_update_relaunch_pending() {
+    if let Some(p) = update_relaunch_marker_path() {
+        let _ = std::fs::write(&p, hbb_common::chrono::Local::now().to_rfc3339());
+    }
+}
+
+/// 是否有"更新后没能拉起客户端"的待重试标记。
+pub fn has_update_relaunch_pending() -> bool {
+    update_relaunch_marker_path()
+        .map(|p| p.exists())
+        .unwrap_or(false)
+}
+
+pub fn clear_update_relaunch_pending() {
+    if let Some(p) = update_relaunch_marker_path() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// 主窗口或托盘是否已经有进程在跑。
+pub fn is_client_running() -> bool {
+    let (_, _, _, exe) = get_install_info();
+    let name = std::path::Path::new(&exe)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return false;
+    }
+    !crate::platform::get_pids_of_process_with_args(&name, &[] as &[&str]).is_empty()
+        || !crate::platform::get_pids_of_process_with_args(&name, &["--tray"]).is_empty()
 }
 
 pub fn get_tray_shortcut(
