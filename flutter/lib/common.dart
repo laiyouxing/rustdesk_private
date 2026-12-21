@@ -1281,6 +1281,53 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   }
 }
 
+/// 软件内更新提示弹窗（手动更新与自动更新共用）。
+void showUpdateMsgBox({
+  required String text,
+  required VoidCallback onSubmit,
+  int submitTimeout = 5,
+}) {
+  msgBox(
+    gFFI.sessionId,
+    'custom-nocancel',
+    '{$appName} Update',
+    text,
+    '',
+    gFFI.dialogManager,
+    onSubmit: onSubmit,
+    submitTimeout: submitTimeout,
+  );
+}
+
+Future<void> _showAutoUpdatePrompt(Map<String, dynamic> evt) async {
+  if (isDesktop) {
+    try {
+      await windowOnTop(null);
+    } catch (e) {
+      debugPrint('show auto update prompt: bring window to front failed: $e');
+    }
+  }
+  final version = evt['version'] is String ? evt['version'] as String : '';
+  final seconds =
+      evt['seconds'] is int && (evt['seconds'] as int) > 0 ? evt['seconds'] as int : 5;
+  final reason = evt['reason'] == 'force'
+      ? translate('Server requires forced update')
+      : translate('Auto update is enabled on this client');
+  final text = [
+    '${translate('New version')} $version',
+    '${translate('Auto-update reason')}: $reason',
+    '${translate('The client will close in')} $seconds ${translate('seconds and start updating')}',
+  ].join('\n');
+  debugPrint('show auto update prompt: $version, $text');
+  showUpdateMsgBox(
+    text: text,
+    submitTimeout: seconds,
+    onSubmit: () {
+      bind.mainSetCommon(key: 'auto-update-confirm', value: '1');
+    },
+  );
+}
+
 Color? _msgboxColor(String type) {
   if (type == "input-password" || type == "custom-os-password") {
     return Color(0xFFAD448E);
@@ -3571,8 +3618,23 @@ Future<bool> setServerConfig(
     return input;
   }
 
+  String normalizeRelayList(String input) {
+    final seen = <String>{};
+    final list = <String>[];
+    for (final part in input.split(RegExp(r'[,;\s]+'))) {
+      final addr = removeEndSlash(part.trim());
+      if (addr.isEmpty) {
+        continue;
+      }
+      if (seen.add(addr.toLowerCase())) {
+        list.add(addr);
+      }
+    }
+    return list.join(',');
+  }
+
   config.idServer = removeEndSlash(config.idServer.trim());
-  config.relayServer = removeEndSlash(config.relayServer.trim());
+  config.relayServer = normalizeRelayList(config.relayServer);
   config.apiServer = removeEndSlash(config.apiServer.trim());
   config.key = config.key.trim();
   if (controllers != null) {
@@ -3589,13 +3651,22 @@ Future<bool> setServerConfig(
       return false;
     }
   }
-  // relay
+  // relay（支持多个地址，逐个校验）
   if (config.relayServer.isNotEmpty && errMsgs != null) {
-    errMsgs[1].value = translate(await bind.mainTestIfValidServer(
-        server: config.relayServer, testWithProxy: true));
-    if (errMsgs[1].isNotEmpty) {
-      return false;
+    final relays = config.relayServer
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    for (final relay in relays) {
+      final msg = translate(await bind.mainTestIfValidServer(
+          server: relay, testWithProxy: true));
+      if (msg.isNotEmpty) {
+        errMsgs[1].value = relays.length > 1 ? '$relay: $msg' : msg;
+        return false;
+      }
     }
+    errMsgs[1].value = '';
   }
   // api
   if (config.apiServer.isNotEmpty && errMsgs != null) {
@@ -4059,6 +4130,8 @@ void checkUpdate() {
   if (!isWeb) {
     // 修复：custom 客户端同样需要检查自建 api-server 的版本更新，
     // 故移除原 `if (!bind.isCustomClient())` 守卫，使更新检查对所有客户端生效。
+    platformFFI.registerEventHandler(
+        kAutoUpdatePrompt, kAutoUpdatePrompt, _showAutoUpdatePrompt);
     platformFFI.registerEventHandler(
         kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
         (Map<String, dynamic> evt) async {

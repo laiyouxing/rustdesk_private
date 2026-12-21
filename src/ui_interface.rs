@@ -1443,8 +1443,13 @@ async fn check_id(
     id: String,
     uuid: Bytes,
 ) -> &'static str {
+    let resolved = hbb_common::socket_client::resolve_port_family(
+        &rendezvous_server,
+        RENDEZVOUS_PORT,
+    )
+    .await;
     if let Ok(mut socket) = hbb_common::socket_client::connect_tcp(
-        crate::check_port(rendezvous_server, RENDEZVOUS_PORT),
+        crate::check_port(resolved, RENDEZVOUS_PORT),
         CONNECT_TIMEOUT,
     )
     .await

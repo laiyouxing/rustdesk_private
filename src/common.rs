@@ -961,7 +961,8 @@ async fn test_nat_type_() -> ResultType<bool> {
 
     // Fallback: TCP-based NAT detection via hbbs (two different server ports).
     // This is less reliable for UDP hole-punching but works when UDP is blocked.
-    let server1 = Config::get_rendezvous_server();
+    let server1 =
+        socket_client::resolve_port_family(&Config::get_rendezvous_server(), RENDEZVOUS_PORT).await;
     let server2 = crate::increase_port(&server1, -1);
     let mut msg_out = RendezvousMessage::new();
     let serial = Config::get_serial();
@@ -1029,10 +1030,19 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, boo
             a = lic.host;
         }
     }
-    let mut b: Vec<String> = b
-        .drain(..)
-        .map(|x| socket_client::check_port(x, config::RENDEZVOUS_PORT))
-        .collect();
+    let a = if a.trim().is_empty() {
+        a
+    } else {
+        socket_client::resolve_port_family(&a, config::RENDEZVOUS_PORT).await
+    };
+    let raw_b: Vec<String> = b.drain(..).filter(|x| !x.trim().is_empty()).collect();
+    let b: Vec<String> = join_all(raw_b.iter().map(|x| async move {
+        socket_client::resolve_port_family(x, config::RENDEZVOUS_PORT).await
+    }))
+    .await
+    .into_iter()
+    .filter(|x| !x.is_empty())
+    .collect();
     let c = if b.contains(&a) {
         b = b.drain(..).filter(|x| x != &a).collect();
         true
@@ -1081,12 +1091,11 @@ async fn test_rendezvous_server_() {
     for host in servers {
         futs.push(tokio::spawn(async move {
             let tm = std::time::Instant::now();
-            if socket_client::connect_tcp(
-                crate::check_port(&host, RENDEZVOUS_PORT),
-                CONNECT_TIMEOUT,
-            )
-            .await
-            .is_ok()
+            let resolved =
+                socket_client::resolve_port_family(&host, RENDEZVOUS_PORT).await;
+            if socket_client::connect_tcp(&resolved, CONNECT_TIMEOUT)
+                .await
+                .is_ok()
             {
                 let elapsed = tm.elapsed().as_micros();
                 Config::update_latency(&host, elapsed as _);
@@ -2070,6 +2079,77 @@ fn installer_type_matches(download_url: &str) -> bool {
     url_is_msi == installer_is_msi_installed()
 }
 
+/// 自动更新安装前的用户确认通道（由 UI 通过 FFI `auto-update-confirm` 触发）。
+#[cfg(feature = "flutter")]
+static AUTO_UPDATE_CONFIRM: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>> =
+    std::sync::Mutex::new(None);
+
+/// UI 点击确认按钮（或弹窗倒计时结束）后调用，立即进入安装流程。
+pub fn confirm_auto_update() {
+    #[cfg(feature = "flutter")]
+    if let Ok(mut guard) = AUTO_UPDATE_CONFIRM.lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send("1".to_owned());
+        }
+    }
+}
+
+/// 自动更新弹窗的倒计时秒数。
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+const AUTO_UPDATE_PROMPT_SECONDS: u64 = 5;
+
+/// 自动更新下载完成、真正启动安装器之前，向主 UI 推送弹窗并等待确认/倒计时。
+///
+/// 没有 UI 事件通道的进程（例如 `--service` 服务进程）直接继续，保持原来的静默更新行为。
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+async fn prompt_auto_update_before_install(version: &str, url: &str, force_update: bool) {
+    if is_service_process() {
+        log::info!("update: service process has no UI, skip auto update prompt");
+        return;
+    }
+    let rx = match AUTO_UPDATE_CONFIRM.lock() {
+        Ok(mut guard) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *guard = Some(tx);
+            rx
+        }
+        Err(_) => return,
+    };
+    let mut m: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    m.insert("name", "auto_update_prompt".to_owned());
+    m.insert("version", version.to_owned());
+    m.insert("url", url.to_owned());
+    m.insert("reason", if force_update { "force" } else { "auto" }.to_owned());
+    m.insert("seconds", AUTO_UPDATE_PROMPT_SECONDS.to_string());
+    let pushed = match serde_json::to_string(&m) {
+        Ok(data) => crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, data).is_some(),
+        Err(e) => {
+            log::warn!("update: serialize auto update prompt failed: {}", e);
+            false
+        }
+    };
+    if !pushed {
+        if let Ok(mut guard) = AUTO_UPDATE_CONFIRM.lock() {
+            *guard = None;
+        }
+        log::info!("update: no UI event channel, proceed without auto update prompt");
+        return;
+    }
+    log::info!(
+        "update: showing auto update prompt for {} (force={})",
+        version,
+        force_update
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(AUTO_UPDATE_PROMPT_SECONDS + 5), rx).await;
+    if let Ok(mut guard) = AUTO_UPDATE_CONFIRM.lock() {
+        *guard = None;
+    }
+    log::info!("update: auto update prompt finished, proceed to install");
+}
+
+#[cfg(not(all(feature = "flutter", not(any(target_os = "android", target_os = "ios")))))]
+async fn prompt_auto_update_before_install(_version: &str, _url: &str, _force_update: bool) {}
+
 /// 尝试静默下载并安装更新，返回是否已成功把安装交给安装器。
 ///
 /// 下载失败、写盘失败、IPC 失败且直装也失败时返回 false——调用方据此回退到
@@ -2083,6 +2163,8 @@ async fn try_silent_update(
     download_url: &str,
     fallback_url: &str,
     marker: &str,
+    version: &str,
+    force_update: bool,
 ) -> bool {
     let Some(file_path) = crate::updater::get_download_file_from_url(download_url) else {
         log::warn!("silent update: cannot derive file name from {}", download_url);
@@ -2193,6 +2275,8 @@ async fn try_silent_update(
         log::warn!("silent update: non-utf8 path {:?}", file_path);
         return false;
     };
+    // 安装前给用户一个弹窗说明自动更新原因和倒计时；等待确认/超时后再继续。
+    prompt_auto_update_before_install(version, download_url, force_update).await;
     // 先落标记再交给安装器：安装会重启进程，重启后再次检查时凭标记跳过。
     Config::set_option(FORCE_UPDATE_MARKER.to_owned(), marker.to_owned());
     // 优先通过服务 IPC 安装（Windows 上 SYSTEM 权限，无需 UAC 弹窗）；
@@ -2351,8 +2435,15 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
             );
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                auto_installed =
-                    try_silent_update(&client, &download_url, &fallback_url, &marker_now).await;
+                auto_installed = try_silent_update(
+                    &client,
+                    &download_url,
+                    &fallback_url,
+                    &marker_now,
+                    &latest_version,
+                    force_update,
+                )
+                .await;
             }
         }
         // 无论是否自动安装，都先回一次"检查完成"事件：
@@ -2522,7 +2613,11 @@ fn get_api_server_(api: String, custom: String) -> String {
     if !s0.is_empty() {
         let s = crate::increase_port(&s0, -2);
         if s == s0 {
-            return format!("http://{}:{}", s, config::RENDEZVOUS_PORT - 2);
+            let resolved = hbb_common::socket_client::server_addr_with_selected_port(
+                &s0,
+                config::RENDEZVOUS_PORT,
+            );
+            return format!("http://{}", crate::increase_port(&resolved, -2));
         } else {
             return format!("http://{}", s);
         }
@@ -2625,8 +2720,8 @@ fn tcp_proxy_log_target(url: &str) -> String {
 }
 
 #[inline]
-fn get_tcp_proxy_addr() -> String {
-    check_port(Config::get_rendezvous_server(), RENDEZVOUS_PORT)
+async fn get_tcp_proxy_addr() -> String {
+    socket_client::resolve_port_family(&Config::get_rendezvous_server(), RENDEZVOUS_PORT).await
 }
 
 /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
@@ -2642,7 +2737,7 @@ async fn tcp_proxy_request(
     body: &[u8],
     headers: Vec<HeaderEntry>,
 ) -> ResultType<HttpProxyResponse> {
-    let tcp_addr = get_tcp_proxy_addr();
+    let tcp_addr = get_tcp_proxy_addr().await;
     if tcp_addr.is_empty() {
         bail!("No rendezvous server configured for TCP proxy");
     }
@@ -6011,7 +6106,8 @@ pub async fn relay_upgrade_task(
 
     // Send TestNatRequest to hbbs using Phase3's own socket, get the
     // real NAT mapping for THIS socket (not a stale one from minutes ago).
-    let hbbs_host = Config::get_rendezvous_server();
+    let hbbs_host =
+        socket_client::resolve_port_family(&Config::get_rendezvous_server(), RENDEZVOUS_PORT).await;
     if !hbbs_host.is_empty() {
         // 阻塞 DNS 移出 async 线程
         let hbbs_res = {
@@ -7654,27 +7750,25 @@ mod tests {
     }
 
     #[test]
-    fn test_get_tcp_proxy_addr_normalizes_bare_ipv6_host() {
-        struct RestoreCustomRendezvousServer(String);
-
-        impl Drop for RestoreCustomRendezvousServer {
-            fn drop(&mut self) {
-                Config::set_option(
-                    keys::OPTION_CUSTOM_RENDEZVOUS_SERVER.to_string(),
-                    self.0.clone(),
-                );
-            }
-        }
-
-        let _restore = RestoreCustomRendezvousServer(Config::get_option(
-            keys::OPTION_CUSTOM_RENDEZVOUS_SERVER,
-        ));
-        Config::set_option(
-            keys::OPTION_CUSTOM_RENDEZVOUS_SERVER.to_string(),
-            "1:2".to_string(),
+    fn test_port_family_candidates_normalizes_bare_ipv6_host() {
+        assert_eq!(
+            socket_client::port_family_candidates("1:2", RENDEZVOUS_PORT),
+            vec![
+                format!("[1:2]:{RENDEZVOUS_PORT}"),
+                format!("[1:2]:{}", RENDEZVOUS_PORT - 10000)
+            ]
         );
-
-        assert_eq!(get_tcp_proxy_addr(), format!("[1:2]:{RENDEZVOUS_PORT}"));
+        assert_eq!(
+            socket_client::port_family_candidates("example.com", RENDEZVOUS_PORT),
+            vec![
+                format!("example.com:{RENDEZVOUS_PORT}"),
+                format!("example.com:{}", RENDEZVOUS_PORT - 10000)
+            ]
+        );
+        assert_eq!(
+            socket_client::port_family_candidates("example.com:12345", RENDEZVOUS_PORT),
+            vec!["example.com:12345".to_string()]
+        );
     }
 
     #[tokio::test]

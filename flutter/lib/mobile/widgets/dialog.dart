@@ -107,7 +107,10 @@ void showServerSettingsWithValue(
 
     Widget buildField(
         String label, TextEditingController controller, String errorMsg,
-        {String? Function(String?)? validator, bool autofocus = false}) {
+        {String? Function(String?)? validator,
+        bool autofocus = false,
+        int? maxLines,
+        String? helperText}) {
       if (isDesktop || isWeb) {
         return Row(
           children: [
@@ -119,8 +122,10 @@ void showServerSettingsWithValue(
             Expanded(
               child: TextFormField(
                 controller: controller,
+                maxLines: maxLines,
                 decoration: InputDecoration(
                   errorText: errorMsg.isEmpty ? null : errorMsg,
+                  helperText: helperText,
                   contentPadding:
                       EdgeInsets.symmetric(horizontal: 8, vertical: 12),
                 ),
@@ -134,9 +139,11 @@ void showServerSettingsWithValue(
 
       return TextFormField(
         controller: controller,
+        maxLines: maxLines,
         decoration: InputDecoration(
           labelText: label,
           errorText: errorMsg.isEmpty ? null : errorMsg,
+          helperText: helperText,
         ),
         validator: validator,
       ).workaroundFreezeLinuxMint();
@@ -159,8 +166,11 @@ void showServerSettingsWithValue(
                       autofocus: true),
                   SizedBox(height: 8),
                   if (!isIOS && !isWeb) ...[
-                    buildField(translate('Relay Server'), relayCtrl,
-                        relayServerMsg.value),
+                    buildField(
+                        translate('Relay Server'), relayCtrl,
+                        relayServerMsg.value,
+                        maxLines: 3,
+                        helperText: translate('whitelist_sep')),
                     SizedBox(height: 8),
                   ],
                   buildField(

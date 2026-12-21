@@ -2860,6 +2860,8 @@ pub fn main_get_common(key: String) -> String {
             None => "",
         }
         .to_string();
+    } else if key == "server-hostname" {
+        return crate::hbbs_http::sync::server_hostname();
     } else if key == "has-password-authed-remote-connection" {
         let has = crate::server::AUTHED_CONNS
             .lock()
@@ -2939,6 +2941,10 @@ pub fn main_get_common_sync(key: String) -> SyncReturn<String> {
 }
 
 pub fn main_set_common(_key: String, _value: String) {
+    if _key == "auto-update-confirm" {
+        crate::common::confirm_auto_update();
+        return;
+    }
     #[cfg(target_os = "windows")]
     if _key == "install-printer" && crate::platform::is_win_10_or_greater() {
         std::thread::spawn(move || {

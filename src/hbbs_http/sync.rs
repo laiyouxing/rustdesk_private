@@ -26,6 +26,26 @@ lazy_static::lazy_static! {
     static ref PRO: Arc<Mutex<bool>> = Default::default();
 }
 
+static SERVER_HOSTNAME: Mutex<String> = Mutex::new(String::new());
+
+/// 服务端心跳响应回传的本机名称；空串表示尚未拿到，调用方回落本地名字。
+pub fn server_hostname() -> String {
+    SERVER_HOSTNAME
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn set_server_hostname(name: Option<&str>) {
+    let name = name.unwrap_or("").trim().to_owned();
+    if let Ok(mut g) = SERVER_HOSTNAME.lock() {
+        if *g != name {
+            log::info!("server hostname {:?} -> {:?}", *g, name);
+            *g = name;
+        }
+    }
+}
+
 #[cfg(not(any(target_os = "ios")))]
 pub fn start() {
     let _sender = SENDER.lock().unwrap();
@@ -263,6 +283,10 @@ async fn start_hbbs_sync_async() {
                     // 控制端连接时带 target 的上报不走节流，不受影响。
                     tokio::spawn(crate::common::punch_report_own_addrs());
                     if let Ok(mut rsp) = serde_json::from_str::<HashMap::<&str, Value>>(&s) {
+                        let hostname = rsp
+                            .remove("hostname")
+                            .and_then(|v| v.as_str().map(|s| s.to_owned()));
+                        set_server_hostname(hostname.as_deref());
                         if rsp.remove("sysinfo").is_some() {
                             info_uploaded.uploaded = false;
                             config::Status::set("sysinfo_hash", "".to_owned());

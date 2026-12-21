@@ -98,6 +98,8 @@ pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
 pub const VIDEO_QUEUE_SIZE: usize = 120;
 const MAX_DECODE_FAIL_COUNTER: usize = 3;
+const RELAY_MAX_ATTEMPTS: usize = 3;
+const RELAY_RETRY_HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 
 #[cfg(target_os = "linux")]
 pub const LOGIN_MSG_DESKTOP_NOT_INITED: &str = "Desktop env is not inited";
@@ -294,7 +296,11 @@ impl Client {
         } else {
             if other_server == PUBLIC_SERVER {
                 (
-                    check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
+                    crate::socket_client::resolve_port_family(
+                        RENDEZVOUS_SERVERS[0],
+                        RENDEZVOUS_PORT,
+                    )
+                    .await,
                     RENDEZVOUS_SERVERS[1..]
                         .iter()
                         .map(|x| x.to_string())
@@ -302,7 +308,15 @@ impl Client {
                     true,
                 )
             } else {
-                (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
+                (
+                    crate::socket_client::resolve_port_family(
+                        other_server,
+                        RENDEZVOUS_PORT,
+                    )
+                    .await,
+                    Vec::new(),
+                    true,
+                )
             }
         };
 
@@ -396,7 +410,11 @@ impl Client {
         if socket.is_err() && !servers.is_empty() {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
-                let server = check_port(server, RENDEZVOUS_PORT);
+                let server = crate::socket_client::resolve_port_family(
+                    &server,
+                    RENDEZVOUS_PORT,
+                )
+                .await;
                 socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
                 if socket.is_ok() {
                     rendezvous_server = server;
@@ -421,7 +439,9 @@ impl Client {
         let mut feedback = 0;
         let mut candidates_from_b: Vec<String> = Vec::new();
         let mut rtts_from_b: Vec<i32> = Vec::new();
-        let mut relay_test: tokio::task::JoinHandle<String> = tokio::spawn(async { String::new() });
+        let mut relay_test: tokio::task::JoinHandle<Vec<String>> =
+            tokio::spawn(async { Vec::new() });
+        let mut relay_candidates_ordered: Vec<String> = Vec::new();
         let mut lan_addrs: Vec<SocketAddr> = Vec::new();
         use hbb_common::protobuf::Enum;
         let nat_type = if interface.is_force_relay() {
@@ -585,16 +605,33 @@ impl Client {
                                         .collect();
                                 let mut cands = relay_candidates;
                                 let mut rtts = relay_rtts;
-                                // 把调度表里、且不在 hbbs 候选中的中继补进来一起实测
-                                for a in sched {
-                                    let a = norm_relay_addr(&a);
-                                    if a.is_empty() {
-                                        continue;
-                                    }
-                                    // 候选表里的地址可能还没补端口，比较前统一规范化
-                                    if !cands.iter().any(|c| norm_relay_addr(c) == a) {
-                                        cands.push(a);
-                                        rtts.push(i32::MAX);
+                                let b_confirmed = !cands.is_empty();
+                                let b_reported_no_relay =
+                                    cands.is_empty() && relay_primary.is_empty();
+                                if b_confirmed {
+                                    // B 已实测过这些候选并只回传可达地址；以 B 的
+                                    // 结果为准，不再混入未经 B 验证的调度表候选，
+                                    // 否则 A 可能选中 B 实际连不上的中继。
+                                    log::info!(
+                                        "using {} B-confirmed relay candidate(s), skip scheduler relays",
+                                        cands.len()
+                                    );
+                                } else if b_reported_no_relay {
+                                    log::warn!(
+                                        "B reported no reachable relay; not adding scheduler candidates"
+                                    );
+                                } else {
+                                    // 兼容旧版 B（未返回候选列表）：仍用调度表补测。
+                                    for a in sched {
+                                        let a = norm_relay_addr(&a);
+                                        if a.is_empty() {
+                                            continue;
+                                        }
+                                        // 候选表里的地址可能还没补端口，比较前统一规范化
+                                        if !cands.iter().any(|c| norm_relay_addr(c) == a) {
+                                            cands.push(a);
+                                            rtts.push(i32::MAX);
+                                        }
                                     }
                                 }
                                 select_best_relay(
@@ -631,11 +668,14 @@ impl Client {
             }
         }
         // Await the background relay latency test.
-        if let Ok(best) = relay_test.await {
-            if !best.is_empty() && best != relay_server {
-                log::info!("A relay selection: '{}' -> '{}'", relay_server, best);
-                relay_server = best;
+        if let Ok(best_list) = relay_test.await {
+            if let Some(best) = best_list.first() {
+                if !best.is_empty() && *best != relay_server {
+                    log::info!("A relay selection: '{}' -> '{}'", relay_server, best);
+                    relay_server = best.clone();
+                }
             }
+            relay_candidates_ordered = best_list;
         }
 
         // ===== 中继前打洞（优先直连）=====
@@ -736,49 +776,166 @@ impl Client {
         //   2) hbbs 同主机的 21117 端口（标准部署中 hbbr 与 hbbs 同机）。
         // 注意：这里只补"空"的情况，hbbs 给出了地址时行为完全不变。
         if relay_server.is_empty() {
-            let mut fallback = Config::get_option("relay-server");
-            if fallback.is_empty() {
-                fallback = crate::increase_port(&rendezvous_server, 1);
+            let mut fallbacks = Config::get_relay_servers();
+            if fallbacks.is_empty() {
+                fallbacks.push(crate::increase_port(&rendezvous_server, 1));
+            }
+            let mut iter = fallbacks.into_iter();
+            relay_server = iter.next().unwrap_or_default();
+            // 其余自定义中继地址作为后续候选，按顺序尝试。
+            for (i, extra) in iter.enumerate() {
+                relay_candidates_ordered.insert(i, extra);
             }
             log::info!(
-                "hbbs returned empty relay_server, fallback to '{}'",
-                fallback
-            );
-            relay_server = fallback;
-        }
-
-        // 控制端：如果能和 hbbr 走内网（relay-server-lan 配置的地址 TCP 可达），
-        // **本机**优先连内网地址，避免流量出公网再绕回来。
-        //
-        // ⚠️ 只改"本机连接目标"，**通告给对端的中继地址必须保持公网地址**：
-        // hbbs 收到 RequestRelay 后会把 `relay_server` 字段**原样**转发给被控端 B
-        // （见 rustdesk-server 的 handle RequestRelay 分支，它只改 socket_addr），
-        // B 就用这个地址去连中继。若这里填内网地址，外网 B 必然连不上，
-        // 表现为"配了内网中继之后，跨网会话直接失败"。
-        // 两者指向同一个 hbbr（hbbr 按 uuid 配对、不看接入地址），所以可以不同。
-        let public_relay = relay_server.clone();
-        if let Some(lan) = crate::common::pick_lan_relay(&relay_server).await {
-            log::info!(
-                "using lan relay '{}' locally instead of '{}' (advertise '{}' to peer)",
-                lan,
+                "hbbs returned empty relay_server, fallback to '{}' ({} configured)",
                 relay_server,
-                public_relay
+                relay_candidates_ordered.len().max(1)
             );
-            relay_server = lan;
         }
 
-        let mut relay_conn = Self::request_relay(
-            &peer,
-            relay_server.clone(),
-            public_relay.clone(),
-            &rendezvous_server,
-            secure,
-            &key,
-            &token,
-            conn_type,
-        )
-        .await?;
-        let pk = Self::secure_connection(&peer, signed_id_pk.clone(), &key, &mut relay_conn).await?;
+        // 控制端：按综合评分顺序依次尝试候选中继；某个候选连接或握手失败时
+        // 自动切换到下一个候选（最多 RELAY_MAX_ATTEMPTS 个），避免一个中继
+        // 连不上就把整次会话拖到 18s 超时。
+        if relay_candidates_ordered.is_empty() {
+            relay_candidates_ordered.push(relay_server.clone());
+        }
+        let mut ordered_relays: Vec<String> = Vec::new();
+        let mut seen_relays = std::collections::HashSet::new();
+        for candidate in std::iter::once(relay_server.clone())
+            .chain(relay_candidates_ordered.into_iter())
+        {
+            let candidate = candidate.trim();
+            if candidate.is_empty() {
+                continue;
+            }
+            let key = norm_relay_addr(candidate);
+            if seen_relays.insert(key) {
+                ordered_relays.push(candidate.to_owned());
+            }
+        }
+        let max_attempts = std::cmp::min(ordered_relays.len(), RELAY_MAX_ATTEMPTS);
+        if ordered_relays.len() > max_attempts {
+            log::info!(
+                "relay fallback: {} reachable candidate(s), trying first {}",
+                ordered_relays.len(),
+                max_attempts
+            );
+        }
+        let mut public_relay = relay_server.clone();
+        let mut established: Option<(Stream, Option<Vec<u8>>)> = None;
+        let mut last_err: Option<String> = None;
+        let mut tried = 0usize;
+        for (idx, advertise_relay) in ordered_relays.iter().take(max_attempts).enumerate() {
+            tried += 1;
+            // 无端口中继先试 3 系端口，不通再回退 2 系端口；显式端口原样保留。
+            let advertise_relay = hbb_common::socket_client::resolve_port_family(
+                advertise_relay,
+                RELAY_PORT,
+            )
+            .await;
+            // 单条候选：本机若能走内网连同一台 hbbr，则**本机**改连内网地址，
+            // 但通告给对端 B 的仍是公网地址（hbbr 按 uuid 配对）。
+            let mut local_relay = advertise_relay.clone();
+            if let Some(lan) = crate::common::pick_lan_relay(&advertise_relay).await {
+                log::info!(
+                    "relay attempt {}/{}: using lan relay '{}' locally instead of '{}' (advertise '{}' to peer)",
+                    idx + 1,
+                    max_attempts,
+                    lan,
+                    advertise_relay,
+                    advertise_relay
+                );
+                local_relay = lan;
+            }
+            log::info!(
+                "relay attempt {}/{}: candidate '{}'",
+                idx + 1,
+                max_attempts,
+                advertise_relay
+            );
+            let mut conn = match Self::request_relay(
+                &peer,
+                local_relay,
+                advertise_relay.clone(),
+                &rendezvous_server,
+                secure,
+                &key,
+                &token,
+                conn_type,
+            )
+            .await
+            {
+                Ok(conn) => conn,
+                Err(e) => {
+                    log::warn!(
+                        "relay attempt {}/{}: request_relay via '{}' failed: {}",
+                        idx + 1,
+                        max_attempts,
+                        advertise_relay,
+                        e
+                    );
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+            };
+            let handshake_timeout = if idx == 0 {
+                READ_TIMEOUT
+            } else {
+                RELAY_RETRY_HANDSHAKE_TIMEOUT_MS
+            };
+            match timeout(
+                handshake_timeout,
+                Self::secure_connection(&peer, signed_id_pk.clone(), &key, &mut conn),
+            )
+            .await
+            {
+                Ok(Ok(pk)) => {
+                    log::info!(
+                        "relay established via '{}' (attempt {}/{})",
+                        advertise_relay,
+                        idx + 1,
+                        max_attempts
+                    );
+                    relay_server = advertise_relay.clone();
+                    public_relay = advertise_relay.clone();
+                    established = Some((conn, pk));
+                    break;
+                }
+                Ok(Err(e)) => {
+                    log::warn!(
+                        "relay attempt {}/{}: secure_connection via '{}' failed: {}",
+                        idx + 1,
+                        max_attempts,
+                        advertise_relay,
+                        e
+                    );
+                    last_err = Some(e.to_string());
+                }
+                Err(_) => {
+                    log::warn!(
+                        "relay attempt {}/{}: secure_connection via '{}' timed out after {}ms",
+                        idx + 1,
+                        max_attempts,
+                        advertise_relay,
+                        handshake_timeout
+                    );
+                    last_err = Some(format!(
+                        "handshake timed out after {}ms",
+                        handshake_timeout
+                    ));
+                }
+            }
+        }
+        let (relay_conn, pk) = match established {
+            Some(v) => v,
+            None => bail!(
+                "Failed to establish relay connection (tried {} candidate(s)): {}",
+                tried,
+                last_err
+                    .as_deref()
+                    .unwrap_or("no reachable relay candidate")
+            ),
+        };
 
         // Parallel LAN test after relay is stable: all LAN addresses simultaneous.
         // select_ok 取第一个成功的，其他自动取消（此时 relay 已稳定，cancel 无害）。
@@ -3076,7 +3233,10 @@ impl LoginConfigHandler {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let my_id = Config::get_id();
         let (my_id, pure_id) = if let Some((id, _, _)) = self.other_server.as_ref() {
-            let server = Config::get_rendezvous_server();
+            let server = hbb_common::socket_client::server_addr_with_selected_port(
+                &Config::get_rendezvous_server(),
+                RENDEZVOUS_PORT,
+            );
             (format!("{my_id}@{server}"), id.clone())
         } else {
             (my_id, self.id.clone())
@@ -4770,7 +4930,7 @@ async fn select_best_relay(
     rtts_from_b: &[i32],
     my_region: &str,
     region_of: &std::collections::HashMap<String, String>,
-) -> String {
+) -> Vec<String> {
     let mut hosts: Vec<(String, i32)> = Vec::new();
     // 顺序很重要：**先放候选**（带 B 侧实测 RTT），再补 primary。
     //
@@ -4798,19 +4958,28 @@ async fn select_best_relay(
             hosts.push((primary_norm, i32::MAX));
         }
     }
-    if hosts.len() <= 1 {
-        return primary.to_owned();
+    if hosts.is_empty() {
+        if primary.trim().is_empty() {
+            return Vec::new();
+        }
+        return vec![norm_relay_addr(primary)];
+    }
+    if hosts.len() == 1 {
+        return vec![hosts[0].0.clone()];
     }
     log::info!(
         "A probing {} relay candidate(s) for reachability + RTT",
         hosts.len()
     );
     let probes = hosts.into_iter().map(|(host, b_rtt)| async move {
+        // 无端口候选中继先探测 3 系端口，不通再回退 2 系端口。
+        let resolved =
+            hbb_common::socket_client::resolve_port_family(&host, RELAY_PORT).await;
         let begin = std::time::Instant::now();
-        let ok = hbb_common::socket_client::connect_tcp(host.as_str(), 1200)
+        let ok = hbb_common::socket_client::connect_tcp(resolved.as_str(), 1200)
             .await
             .is_ok();
-        (host, b_rtt, ok, begin.elapsed().as_millis() as i64)
+        (host, resolved, b_rtt, ok, begin.elapsed().as_millis() as i64)
     });
     let results = hbb_common::futures::future::join_all(probes).await;
     // B 侧只上报"候选列表"里各中继的 RTT，**不含主中继**（hbbs 把主中继单独放在
@@ -4818,20 +4987,22 @@ async fn select_best_relay(
     // 候选挤掉。这里用已知 B 侧 RTT 的均值作为未知项的估计值，避免系统性偏差。
     let known_b: Vec<i64> = results
         .iter()
-        .filter(|(_, b, ok, _)| *ok && *b != i32::MAX && *b >= 0)
-        .map(|(_, b, _, _)| *b as i64)
+        .filter(|(_, _, b, ok, _)| *ok && *b != i32::MAX && *b >= 0)
+        .map(|(_, _, b, _, _)| *b as i64)
         .collect();
     let default_b = if known_b.is_empty() {
         0
     } else {
         known_b.iter().sum::<i64>() / known_b.len() as i64
     };
-    let mut best: Option<(i64, String)> = None;
+    let mut scored: Vec<(i64, usize, String)> = Vec::new();
     // 注意 `results` 的顺序 = `hosts` 的顺序 = 候选顺序 = hbbs 下发的调度顺序
-    // （api-server 已按分数排好序）。下面用**严格小于**比较，评分相同时保留
-    // 先出现的那个，于是平手时调度顺序说了算——这让"人工权重 / 调度权重"在
-    // 同机房、同线路这类延迟打平的场景下真正体现出来，而不是撞运气。
-    for (host, b_rtt, reachable, a_rtt) in results {
+    // （api-server 已按分数排好序）。按 score 升序、平手时保留先出现的那个，
+    // 于是平手时调度顺序说了算——这让"人工权重 / 调度权重"在同机房、同线路
+    // 这类延迟打平的场景下真正体现出来，而不是撞运气。
+    for (idx, (original_host, host, b_rtt, reachable, a_rtt)) in
+        results.into_iter().enumerate()
+    {
         if !reachable {
             log::info!("  relay '{}': unreachable, skip", host);
             continue;
@@ -4843,7 +5014,10 @@ async fn select_best_relay(
         // 注意 region_of 的 key 已由调用方规范化（补端口），与 host 同格式。
         let mut region_penalty = 0i64;
         if !my_region.is_empty() {
-            if let Some(peer_region) = region_of.get(&host) {
+            if let Some(peer_region) = region_of
+                .get(&original_host)
+                .or_else(|| region_of.get(&host))
+            {
                 if !peer_region.is_empty() && peer_region != my_region {
                     region_penalty = REGION_PENALTY_MS;
                     score += region_penalty;
@@ -4863,23 +5037,23 @@ async fn select_best_relay(
             region_penalty,
             score
         );
-        // 严格小于才替换：评分相同时保留先出现的（= 调度顺序靠前的），
-        // 这样平手时调度顺序说了算。
-        if best.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
-            best = Some((score, host));
-        }
+        scored.push((score, idx, host));
     }
-    match best {
-        Some((score, host)) => {
-            log::info!("A selected relay '{}' (score {}ms)", host, score);
-            host
+    if scored.is_empty() {
+        log::warn!(
+            "all relay candidates unreachable, falling back to '{}'",
+            primary
+        );
+        if primary.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![norm_relay_addr(primary)]
         }
-        None => {
-            log::warn!(
-                "all relay candidates unreachable, falling back to '{}'",
-                primary
-            );
-            primary.to_owned()
-        }
+    } else {
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let best_host = scored[0].2.clone();
+        let best_score = scored[0].0;
+        log::info!("A selected relay '{}' (score {}ms)", best_host, best_score);
+        scored.into_iter().map(|(_, _, host)| host).collect()
     }
 }

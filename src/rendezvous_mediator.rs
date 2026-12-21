@@ -409,40 +409,78 @@ impl RendezvousMediator {
                 let punch_nat_type = NatType::from_i32(Config::get_nat_type())
                     .unwrap_or(NatType::UNKNOWN_NAT);
                 tokio::spawn(async move {
-                    // If hbbs provided relay candidates, test latency and sort them.
-                    // The sorted list (top 3) is sent back so A can also test and
-                    // compute combined (A + B) RTT for optimal relay selection.
-                    let (picked, candidates, candidate_rtts) = if relay_servers.len() > 1 {
+                    // Local config override takes highest priority. Probe every
+                    // configured address (comma/newline separated) so B never
+                    // advertises a relay that B itself cannot reach.
+                    let cfg_servers = Config::get_relay_servers();
+                    let (final_relay, final_candidates, final_rtts) = if !cfg_servers.is_empty() {
                         let (sorted_hosts, sorted_rtts) =
-                            sort_relays_by_latency(&relay_servers).await;
-                        let best = sorted_hosts.first().cloned().unwrap_or_default();
-                        log::info!(
-                            "B tested {} relays, best='{}'({}ms), hbbs default='{}'",
-                            sorted_hosts.len(),
-                            best,
-                            sorted_rtts.first().copied().unwrap_or(0),
-                            provided_relay_server,
-                        );
-                        // 回传候选给 A 评估：只含 B **实测可达**的地址（不可达项已在
-                        // sort_relays_by_latency 里丢弃——A 选中后会原样通告给 B，
-                        // B 连不上会直接导致会话建不起来）。上限 8 条控制 A 侧探测耗时。
-                        let top_n: Vec<String> =
-                            sorted_hosts.into_iter().take(8).collect();
-                        let top_rtts: Vec<i32> =
-                            sorted_rtts.into_iter().take(8).collect();
-                        (best, top_n, top_rtts)
-                    } else if relay_servers.len() == 1 {
-                        (relay_servers[0].clone(), vec![], vec![])
-                    } else {
-                        (provided_relay_server.clone(), vec![], vec![])
-                    };
-                    // Local config override takes highest priority
-                    let (final_relay, final_candidates, final_rtts) = {
-                        let cfg = Config::get_option("relay-server");
-                        if cfg.is_empty() {
-                            (picked, candidates, candidate_rtts)
+                            sort_relays_by_latency(&cfg_servers).await;
+                        if sorted_hosts.is_empty() {
+                            log::warn!(
+                                "B configured relay-server {:?} are unreachable",
+                                cfg_servers
+                            );
+                            (String::new(), vec![], vec![])
                         } else {
-                            (cfg, vec![], vec![])
+                            log::info!(
+                                "B configured relay-server '{}' reachable ({}ms), {} configured",
+                                sorted_hosts[0],
+                                sorted_rtts[0],
+                                cfg_servers.len()
+                            );
+                            (sorted_hosts[0].clone(), sorted_hosts, sorted_rtts)
+                        }
+                    } else {
+                        // Probe every candidate (including the single-candidate case)
+                        // plus hbbs primary if it is not already in the list. Only
+                        // addresses verified reachable from B are returned to A.
+                        let mut probe_hosts = relay_servers.clone();
+                        if !provided_relay_server.trim().is_empty() {
+                            let primary_norm = crate::check_port(
+                                provided_relay_server.trim(),
+                                RELAY_PORT,
+                            )
+                            .to_lowercase();
+                            let already = probe_hosts.iter().any(|r| {
+                                crate::check_port(r.trim(), RELAY_PORT).to_lowercase()
+                                    == primary_norm
+                            });
+                            if !already {
+                                probe_hosts.push(provided_relay_server.clone());
+                            }
+                        }
+                        if probe_hosts.is_empty() {
+                            (provided_relay_server.clone(), vec![], vec![])
+                        } else {
+                            let (sorted_hosts, sorted_rtts) =
+                                sort_relays_by_latency(&probe_hosts).await;
+                            if sorted_hosts.is_empty() {
+                                // Do NOT fall back to an untested first candidate:
+                                // that would make A believe it is B-reachable and
+                                // cause a long handshake timeout on the wrong relay.
+                                log::warn!(
+                                    "B found no reachable relay among {} candidate(s), reporting no relay",
+                                    probe_hosts.len()
+                                );
+                                (String::new(), vec![], vec![])
+                            } else {
+                                let best = sorted_hosts[0].clone();
+                                log::info!(
+                                    "B tested {} relays, best='{}'({}ms), hbbs default='{}'",
+                                    sorted_hosts.len(),
+                                    best,
+                                    sorted_rtts[0],
+                                    provided_relay_server,
+                                );
+                                // 回传候选给 A 评估：只含 B **实测可达**的地址。
+                                // 上限 8 条控制 A 侧探测耗时。
+                                let top_n: Vec<String> =
+                                    sorted_hosts.into_iter().take(8).collect();
+                                let top_rtts: Vec<i32> =
+                                    sorted_rtts.into_iter().take(8).collect();
+                                (best, top_n, top_rtts)
+                            }
                         }
                     };
                     log::info!("B using relay_server: {}", final_relay);
@@ -560,6 +598,7 @@ impl RendezvousMediator {
     }
 
     pub async fn start(server: ServerPtr, host: String) -> ResultType<()> {
+        let host = hbb_common::socket_client::resolve_port_family(&host, RENDEZVOUS_PORT).await;
         log::info!("start rendezvous mediator of {}", host);
         //If the investment agent type is http or https, then tcp forwarding is enabled.
         if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
@@ -614,6 +653,11 @@ impl RendezvousMediator {
             uuid,
             secure,
         );
+        let relay_server = hbb_common::socket_client::resolve_port_family(
+            &relay_server,
+            RELAY_PORT,
+        )
+        .await;
         // 被控端：如果配置了内网中继（relay-server-lan），且该地址 TCP 可达，
         // 就直接用它连中继——避免流量出公网再绕回来。hbbr 按 uuid 配对，
         // 控制端仍可用公网地址接入同一个 hbbr，不影响配对。
@@ -666,7 +710,7 @@ impl RendezvousMediator {
         *last = (fla.socket_addr.to_vec(), addr, Instant::now());
         drop(last);
         let peer_addr_v6 = hbb_common::AddrMangle::decode(&fla.socket_addr_v6);
-        let relay_server = self.get_relay_server(fla.relay_server.clone());
+        let relay_server = self.get_relay_server(fla.relay_server.clone()).await;
         let relay = use_ws() || Config::is_proxy();
         let mut socket_addr_v6 = Default::default();
         // 必须同时满足：对端有 v6 地址、不走中继、且**用户开启了 IPv6 打洞**。
@@ -838,15 +882,29 @@ impl RendezvousMediator {
         Ok(())
     }
 
-    fn get_relay_server(&self, provided_by_rendezvous_server: String) -> String {
-        let mut relay_server = Config::get_option("relay-server");
-        if relay_server.is_empty() {
-            relay_server = provided_by_rendezvous_server;
+    async fn get_relay_server(&self, provided_by_rendezvous_server: String) -> String {
+        let configured = Config::get_relay_servers();
+        if !configured.is_empty() {
+            let (hosts, _) = sort_relays_by_latency(&configured).await;
+            if let Some(first) = hosts.first() {
+                return first.to_owned();
+            }
+            // Keep the legacy behavior of preferring config even when no
+            // candidate is reachable, but normalize its port family.
+            return hbb_common::socket_client::resolve_port_family(
+                &configured[0],
+                RELAY_PORT,
+            )
+            .await;
         }
-        if relay_server.is_empty() {
-            relay_server = crate::increase_port(&self.host, 1);
+        if !provided_by_rendezvous_server.trim().is_empty() {
+            return hbb_common::socket_client::resolve_port_family(
+                &provided_by_rendezvous_server,
+                RELAY_PORT,
+            )
+            .await;
         }
-        relay_server
+        crate::increase_port(&self.host, 1)
     }
 }
 
@@ -1406,27 +1464,28 @@ impl Drop for CheckIfResendPk {
 
 /// Test TCP latency to each relay server and return them sorted by RTT (fastest first).
 /// Returns (sorted_hosts, sorted_rtts_ms). Hosts include port (e.g., "host:21117").
+/// Only reachable relays are returned; an empty result means none of the candidates
+/// are reachable from this side.
 async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i32>) {
     if relay_servers.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    if relay_servers.len() == 1 {
-        let host = if !relay_servers[0].contains(':') {
-            format!("{}:{}", relay_servers[0], RELAY_PORT)
-        } else {
-            relay_servers[0].clone()
-        };
-        return (vec![host], vec![0]);
-    }
 
     let mut futs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for rs in relay_servers.iter() {
-        let host = if !rs.contains(':') {
-            format!("{}:{}", rs, RELAY_PORT)
-        } else {
-            rs.clone()
-        };
+        let trimmed = rs.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let host_key = crate::check_port(trimmed, RELAY_PORT).to_lowercase();
+        if !seen.insert(host_key) {
+            continue;
+        }
+        let raw = trimmed.to_owned();
         futs.push(tokio::spawn(async move {
+            // 无端口中继先试 3 系端口，不通再回退 2 系端口。
+            let host = hbb_common::socket_client::resolve_port_family(&raw, RELAY_PORT).await;
             let begin = Instant::now();
             match hbb_common::socket_client::connect_tcp(&*host, 2000).await {
                 Ok(_) => {
@@ -1443,6 +1502,9 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
             }
         }));
     }
+    if futs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
 
     let results = join_all(futs).await;
     let mut sorted: Vec<_> = results
@@ -1452,13 +1514,11 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
     sorted.sort_by(|a, b| a.1.cmp(&b.1));
 
     if sorted.is_empty() {
-        log::warn!("No relay reachable from B, returning first candidate");
-        let host = if !relay_servers[0].contains(':') {
-            format!("{}:{}", relay_servers[0], RELAY_PORT)
-        } else {
-            relay_servers[0].clone()
-        };
-        (vec![host], vec![0])
+        log::warn!(
+            "No relay reachable from B among {} candidate(s)",
+            relay_servers.len()
+        );
+        (Vec::new(), Vec::new())
     } else {
         let (hosts, rtts): (Vec<_>, Vec<_>) = sorted.into_iter().unzip();
         log::info!("Relay latency order: {:?} rtts={:?}", hosts, rtts);

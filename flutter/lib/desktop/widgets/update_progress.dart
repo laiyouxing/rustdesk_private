@@ -234,18 +234,12 @@ class UpdateProgressState extends State<UpdateProgress> {
   }
 
   void updateMsgBox() {
-    msgBox(
-      gFFI.sessionId,
-      'custom-nocancel',
-      '{$appName} Update',
-      '{$appName}-to-update-tip',
-      '',
-      gFFI.dialogManager,
+    showUpdateMsgBox(
+      text: '{$appName}-to-update-tip',
       onSubmit: () {
         debugPrint('Downloaded, update to new version now');
         bind.mainSetCommon(key: 'update-me', value: widget.downloadUrl);
       },
-      submitTimeout: 5,
     );
   }
 

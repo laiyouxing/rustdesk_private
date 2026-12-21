@@ -485,19 +485,50 @@ class ServerModel with ChangeNotifier {
     }
   }
 
+  String _lastServerHostname = '';
+
+  void _setHostnameText(String value) {
+    if (_hostname.text == value) {
+      return;
+    }
+    _hostname.text = value;
+    _hostname.selection = TextSelection.fromPosition(
+      TextPosition(offset: _hostname.text.length),
+    );
+  }
+
+  /// 首页本机名称优先使用服务端心跳回传的 hostname，取不到时回落本地。
   Future<void> fetchHostname() async {
+    final serverName = await bind.mainGetCommon(key: "server-hostname");
+    _lastServerHostname = serverName;
+    if (serverName.isNotEmpty) {
+      _setHostnameText(serverName);
+      return;
+    }
     _systemHostname = Platform.localHostname;
     final custom = await bind.mainGetOption(key: kOptionCustomHostname);
     if (custom.isEmpty) {
       // 首次使用：用系统主机名作为默认值，自动保存
-      _hostname.text = _systemHostname;
+      _setHostnameText(_systemHostname);
       await bind.mainSetOption(key: kOptionCustomHostname, value: _systemHostname);
     } else {
-      _hostname.text = custom;
+      _setHostnameText(custom);
     }
-    _hostname.selection = TextSelection.fromPosition(
-      TextPosition(offset: _hostname.text.length),
-    );
+  }
+
+  /// 心跳到达后服务端 hostname 可能变化；仅在服务端值变化时刷新输入框，
+  /// 避免定时轮询覆盖用户正在编辑的内容。
+  Future<void> refreshHostnameFromServer() async {
+    final serverName = await bind.mainGetCommon(key: "server-hostname");
+    if (serverName == _lastServerHostname) {
+      return;
+    }
+    _lastServerHostname = serverName;
+    if (serverName.isNotEmpty) {
+      _setHostnameText(serverName);
+    } else {
+      await fetchHostname();
+    }
   }
 
   Future<void> saveHostname(String value) async {
