@@ -1030,13 +1030,13 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, boo
             a = lic.host;
         }
     }
-    let a = if a.trim().is_empty() {
+    let mut a = if a.trim().is_empty() {
         a
     } else {
         socket_client::resolve_port_family(&a, config::RENDEZVOUS_PORT).await
     };
     let raw_b: Vec<String> = b.drain(..).filter(|x| !x.trim().is_empty()).collect();
-    let b: Vec<String> = join_all(raw_b.iter().map(|x| async move {
+    let mut b: Vec<String> = join_all(raw_b.iter().map(|x| async move {
         socket_client::resolve_port_family(x, config::RENDEZVOUS_PORT).await
     }))
     .await
@@ -1093,7 +1093,7 @@ async fn test_rendezvous_server_() {
             let tm = std::time::Instant::now();
             let resolved =
                 socket_client::resolve_port_family(&host, RENDEZVOUS_PORT).await;
-            if socket_client::connect_tcp(&resolved, CONNECT_TIMEOUT)
+            if socket_client::connect_tcp(resolved.as_str(), CONNECT_TIMEOUT)
                 .await
                 .is_ok()
             {

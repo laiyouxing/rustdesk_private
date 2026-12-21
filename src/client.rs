@@ -296,7 +296,7 @@ impl Client {
         } else {
             if other_server == PUBLIC_SERVER {
                 (
-                    crate::socket_client::resolve_port_family(
+                    hbb_common::socket_client::resolve_port_family(
                         RENDEZVOUS_SERVERS[0],
                         RENDEZVOUS_PORT,
                     )
@@ -309,7 +309,7 @@ impl Client {
                 )
             } else {
                 (
-                    crate::socket_client::resolve_port_family(
+                    hbb_common::socket_client::resolve_port_family(
                         other_server,
                         RENDEZVOUS_PORT,
                     )
@@ -410,7 +410,7 @@ impl Client {
         if socket.is_err() && !servers.is_empty() {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
-                let server = crate::socket_client::resolve_port_family(
+                let server = hbb_common::socket_client::resolve_port_family(
                     &server,
                     RENDEZVOUS_PORT,
                 )
