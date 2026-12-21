@@ -55,6 +55,9 @@ pub type NotifyMessageBox = fn(String, String, String, String) -> dyn Future<Out
 
 // the executable name of the portable version
 pub const PORTABLE_APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
+// 更新器进程由自定义客户端服务端拉起时，通过该环境变量传递 APP_NAME，
+// 避免 --update 进程因找不到 custom.txt 而退回默认 RustDesk。
+pub const UPDATE_APP_NAME_ENV_KEY: &str = "RUSTDESK_UPDATE_APP_NAME";
 
 pub const PLATFORM_WINDOWS: &str = "Windows";
 pub const PLATFORM_LINUX: &str = "Linux";
@@ -1725,6 +1728,9 @@ pub async fn pick_lan_relay(base_relay: &str) -> Option<String> {
 /// "{版本}|{下载地址}"，避免同一版本被反复下载安装形成重启循环。
 const FORCE_UPDATE_MARKER: &str = "force-update-marker";
 
+/// 跨 profile 共享的更新失败标记（放在安装目录，服务与用户进程都能读到）。
+const UPDATE_FAILED_FILE: &str = ".update-failed.marker";
+
 /// 安装失败后的退避时长：失败一次后 6 小时内不再重试同一个
 /// "{版本}|{下载地址}"，避免一次失败（UAC 被拒、安装包被杀软占用/删除等）
 /// 就把客户端变成"每次启动都重新下载安装包再安装"的循环——这既费流量，
@@ -1735,18 +1741,20 @@ fn update_failed_marker_prefix(marker: &str) -> String {
     format!("{}|failed@", marker)
 }
 
-/// 记录一次安装失败（带时间戳），用于退避判断。
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn mark_update_failed(marker: &str) {
-    Config::set_option(
-        FORCE_UPDATE_MARKER.to_owned(),
-        format!("{}{}", update_failed_marker_prefix(marker), now_secs()),
-    );
+fn update_failed_file_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join(UPDATE_FAILED_FILE));
+        }
+    }
+    #[cfg(windows)]
+    paths.push(crate::platform::get_custom_client_staging_dir().join(UPDATE_FAILED_FILE));
+    paths.push(Config::path(UPDATE_FAILED_FILE));
+    paths
 }
 
-/// 同一个 "{版本}|{下载地址}" 是否仍处在失败退避窗口内。
-fn update_in_failed_backoff(marker: &str) -> bool {
-    let saved = Config::get_option(FORCE_UPDATE_MARKER);
+fn in_update_backoff(saved: &str, marker: &str) -> bool {
     let Some(ts) = saved
         .strip_prefix(&update_failed_marker_prefix(marker))
         .and_then(|s| s.parse::<u64>().ok())
@@ -1754,6 +1762,76 @@ fn update_in_failed_backoff(marker: &str) -> bool {
         return false;
     };
     now_secs().saturating_sub(ts) < UPDATE_RETRY_BACKOFF_SECS
+}
+
+/// 记录一次安装失败（带时间戳），用于退避判断。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn mark_update_failed(marker: &str) {
+    let failed = format!("{}{}", update_failed_marker_prefix(marker), now_secs());
+    Config::set_option(FORCE_UPDATE_MARKER.to_owned(), failed.clone());
+    for path in update_failed_file_paths() {
+        if std::fs::write(&path, &failed).is_ok() {
+            break;
+        }
+    }
+}
+
+/// 把当前更新 marker 写入共享位置，供安装失败后写失败时间戳。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn write_shared_update_marker(marker: &str) {
+    for path in update_failed_file_paths() {
+        if std::fs::write(&path, marker).is_ok() {
+            break;
+        }
+    }
+}
+
+/// 安装失败时由服务/更新进程调用：读共享 marker 并记录失败时间，保证
+/// 用户进程与服务进程（不同 profile）下一次检查都能看到退避。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn mark_update_failed_from_shared() {
+    for path in update_failed_file_paths() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let raw = raw.trim();
+            let marker = raw.split("|failed@").next().unwrap_or("").trim();
+            if !marker.is_empty() {
+                mark_update_failed(marker);
+                log::warn!("update: marked install failed for {}", marker);
+                return;
+            }
+        }
+    }
+    let raw = Config::get_option(FORCE_UPDATE_MARKER);
+    let marker = raw.split("|failed@").next().unwrap_or("").trim();
+    if !marker.is_empty() {
+        mark_update_failed(marker);
+        log::warn!("update: marked install failed from local marker {}", marker);
+    }
+}
+
+/// 由已经拿到 marker 的进程（如服务端 IPC handler 读取安装器旁边的
+/// `.marker` 文件）记录失败，并同步写共享文件供用户进程退避。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn mark_update_failed_with_marker(marker: &str) {
+    if !marker.trim().is_empty() {
+        mark_update_failed(marker.trim());
+    }
+}
+
+/// 同一个 "{版本}|{下载地址}" 是否仍处在失败退避窗口内。
+fn update_in_failed_backoff(marker: &str) -> bool {
+    let saved = Config::get_option(FORCE_UPDATE_MARKER);
+    if in_update_backoff(&saved, marker) {
+        return true;
+    }
+    for path in update_failed_file_paths() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if in_update_backoff(raw.trim(), marker) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 「静默更新」跨进程互斥。
@@ -2178,19 +2256,46 @@ async fn try_silent_update(
     // 下载前清理历史更新下载残留（保留本次文件名对应的缓存文件）
     crate::updater::cleanup_old_update_files(Some(&file_path));
     // 主地址失败则自动回落到 GitHub（或服务端下发的 fallback_url），两边互补。
-    let mut dl = client.get(download_url).send().await;
-    if dl.is_err() && fallback_url != download_url {
+    let mut resp = match client.get(download_url).send().await {
+        Ok(r) if r.status().is_success() => Some(r),
+        Ok(r) => {
+            log::warn!(
+                "silent update: primary url {} returned HTTP {}",
+                download_url,
+                r.status()
+            );
+            None
+        }
+        Err(e) => {
+            log::warn!("silent update: primary url failed: {}", e);
+            None
+        }
+    };
+    if resp.is_none() && fallback_url != download_url {
         log::info!(
-            "silent update: primary url failed ({:?}), falling back to {}",
-            dl.as_ref().err().map(|e| e.to_string()),
+            "silent update: falling back to {}",
             fallback_url
         );
-        dl = client.get(fallback_url).send().await;
+        resp = match client.get(fallback_url).send().await {
+            Ok(r) if r.status().is_success() => Some(r),
+            Ok(r) => {
+                log::warn!(
+                    "silent update: fallback url {} returned HTTP {}",
+                    fallback_url,
+                    r.status()
+                );
+                None
+            }
+            Err(e) => {
+                log::warn!("silent update: fallback url failed: {}", e);
+                None
+            }
+        };
     }
-    let resp = match dl {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!("silent update: download request failed: {}", e);
+    let resp = match resp {
+        Some(r) => r,
+        None => {
+            log::warn!("silent update: download request failed");
             return false;
         }
     };
@@ -2280,7 +2385,7 @@ async fn try_silent_update(
     // service IPC 安装分支不会走 platform::update_to，这里统一先准备 custom.txt，
     // 否则 --update 进程拿不到 APP_NAME，会按默认 RustDesk 的配置路径启动。
     #[cfg(target_os = "windows")]
-    if path_str.ends_with(".exe") {
+    if path_str.to_lowercase().ends_with(".exe") {
         let custom_client_staging_dir = crate::platform::get_custom_client_staging_dir();
         let stage_result = if crate::is_custom_client() {
             crate::platform::handle_custom_client_staging_dir_before_update(
@@ -2299,12 +2404,24 @@ async fn try_silent_update(
             Ok(())
         };
         if let Err(e) = stage_result {
-            // 暂存失败不阻断更新：--update 进程还有安装目录 custom.txt 回退。
+            // 自定义客户端暂存失败必须阻断更新：--update 进程一旦找不到 custom.txt
+            // 就会按默认 RustDesk 运行，可能杀错进程并读写错误配置。
             log::warn!("silent update: failed to stage custom client files: {}", e);
+            mark_update_failed(marker);
+            return false;
         }
     }
     // 先落标记再交给安装器：安装会重启进程，重启后再次检查时凭标记跳过。
     Config::set_option(FORCE_UPDATE_MARKER.to_owned(), marker.to_owned());
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    write_shared_update_marker(marker);
+    // 服务进程与 UI 进程使用不同的配置 profile，且用户进程通常无法写安装目录；
+    // 安装器旁边的 marker 文件（用户可写、SYSTEM 可读）把 marker 传给服务进程，
+    // 失败时由服务写入安装目录的共享失败标记。
+    let marker_file = format!("{}.marker", path_str);
+    if let Err(e) = std::fs::write(&marker_file, marker) {
+        log::debug!("silent update: write marker file {} failed: {}", marker_file, e);
+    }
     // 优先通过服务 IPC 安装（Windows 上 SYSTEM 权限，无需 UAC 弹窗）；
     // 服务不可用时再直接运行安装器。
     if let Ok(mut stream) = crate::ipc::connect(2000, "").await {
@@ -2335,6 +2452,8 @@ async fn try_silent_update(
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn check_custom_update() -> hbb_common::ResultType<()> {
+    // 手动“检查更新”标记必须在任何早退路径之前取走，否则会残留到下一次自动检查。
+    let manual = take_manual_update_check_flag();
     let api_server = get_api_server(
         Config::get_option("api-server"),
         Config::get_option("custom-rendezvous-server"),
@@ -2412,9 +2531,6 @@ pub async fn check_custom_update() -> hbb_common::ResultType<()> {
     // 于是同一个 1.8.24 被一遍遍下载安装；被 360 拦截时还会每次启动重来。
     // 现在只认 `latest > current`，装完版本号一致自然不再触发。
     let in_backoff = update_in_failed_backoff(&marker_now);
-    // 手动"检查更新"（设置-关于）只报告结果，不在检查过程中下载安装：
-    // 否则 UI 只能靠 15s 超时兜底，用户看到的是"检查超时"。
-    let manual = take_manual_update_check_flag();
     // 安装包类型必须与当前安装方式一致：MSI 安装的机器只接受 .msi，
     // exe（便携/NSIS）安装的机器只接受 .exe。交叉安装会在机器上留下两套
     // 安装（两套卸载项、两个图标），也会被 360 反复拦截，所以宁可不装。
@@ -6879,6 +6995,24 @@ pub async fn relay_upgrade_task(
                             let _ = stage_tx.send(format!(
                                 "TCP 打洞通道稳定性验证失败（{}），继续使用中继", e
                             ));
+                            report_relay_fallback(&Config::get_id(), &peer_id).await;
+                            return false;
+                        }
+                        let conn_type = if target.is_ipv6() {
+                            "direct_v6"
+                        } else {
+                            "direct_v4"
+                        };
+                        if let Err(e) =
+                            report_direct_or_reject(&Config::get_id(), &peer_id, conn_type, &target.to_string())
+                                .await
+                        {
+                            log::warn!(
+                                "[NAT穿透] Phase3 TCP({}) 直连上报失败：{}，放弃直连",
+                                target,
+                                e
+                            );
+                            report_relay_fallback(&Config::get_id(), &peer_id).await;
                             return false;
                         }
                         let mut guard = direct_stream.lock().await;
@@ -7303,7 +7437,29 @@ pub async fn relay_phase3_punch_to_peer(
                                 "Phase3(Host) TCP stream to {} stability check failed: {}, staying on relay",
                                 tcp_target, e
                             );
+                            report_relay_fallback(&Config::get_id(), &peer_id).await;
                             bail!("Phase3(Host) direct TCP stream unstable: {}", e);
+                        }
+                        let conn_type = if tcp_target.is_ipv6() {
+                            "direct_v6"
+                        } else {
+                            "direct_v4"
+                        };
+                        if let Err(e) = report_direct_or_reject(
+                            &Config::get_id(),
+                            &peer_id,
+                            conn_type,
+                            &tcp_target.to_string(),
+                        )
+                        .await
+                        {
+                            log::warn!(
+                                "Phase3(Host) TCP direct report failed for {}: {}, staying on relay",
+                                tcp_target,
+                                e
+                            );
+                            report_relay_fallback(&Config::get_id(), &peer_id).await;
+                            bail!("Phase3(Host) direct TCP report failed: {}", e);
                         }
                         log::info!(
                             "Phase3(Host) TCP stream to {} stable for 30s, switching to direct after {:?}",

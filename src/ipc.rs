@@ -976,12 +976,14 @@ async fn handle(data: Data, stream: &mut Connection) {
             log::info!("Service installing update: {}", file);
             #[cfg(windows)]
             {
+                let mut install_failed = false;
                 if file.to_lowercase().ends_with(".msi") {
                     // 服务（Session 0）静默安装 msi：不依赖 msi 的 LaunchAppTray
                     // （会在服务会话启动托盘，用户桌面不可见），
                     // 安装完成后在用户会话主动启动客户端。
                     if let Err(e) = crate::platform::update_me_msi_silent(&file) {
                         log::error!("Failed to install msi: {}", e);
+                        install_failed = true;
                     }
                     crate::platform::launch_client_after_update();
                 } else {
@@ -990,6 +992,10 @@ async fn handle(data: Data, stream: &mut Connection) {
                     // 结果是"更新完了但应用没起来、平台显示离线"。
                     let status = std::process::Command::new(&file)
                         .arg("--update")
+                        .env(
+                            crate::common::UPDATE_APP_NAME_ENV_KEY,
+                            crate::get_app_name(),
+                        )
                         .status();
                     let exit_code = match &status {
                         Ok(s) => {
@@ -997,11 +1003,13 @@ async fn handle(data: Data, stream: &mut Connection) {
                                 log::info!("update installer finished: success");
                             } else {
                                 log::error!("update installer finished: code={:?}", s.code());
+                                install_failed = true;
                             }
                             s.code()
                         }
                         Err(e) => {
                             log::error!("run update installer failed: {}", e);
+                            install_failed = true;
                             None
                         }
                     };
@@ -1014,10 +1022,30 @@ async fn handle(data: Data, stream: &mut Connection) {
                     // 落一份结果，现场排查"更新完为什么没启动"直接看这个文件
                     crate::platform::write_update_result(&file, exit_code, true);
                 }
+                if install_failed {
+                    let marker_file = format!("{}.marker", file);
+                    match std::fs::read_to_string(&marker_file) {
+                        Ok(marker) => {
+                            crate::common::mark_update_failed_with_marker(&marker);
+                            let _ = std::fs::remove_file(&marker_file);
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "update: failed to read marker file {}: {}",
+                                marker_file,
+                                e
+                            );
+                            crate::common::mark_update_failed_from_shared();
+                        }
+                    }
+                }
             }
             #[cfg(all(not(windows), not(any(target_os = "android", target_os = "ios"))))]
             {
-                let _ = crate::platform::update_to(&file);
+                if let Err(e) = crate::platform::update_to(&file) {
+                    log::error!("Failed to install update: {}", e);
+                    crate::common::mark_update_failed_from_shared();
+                }
             }
         }
         _ => {}

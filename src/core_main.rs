@@ -213,13 +213,18 @@ pub fn core_main() -> Option<Vec<String>> {
                 let text = match crate::platform::prepare_custom_client_update() {
                     Err(e) => {
                         log::error!("Error preparing custom client update: {}", e);
+                        crate::common::mark_update_failed_from_shared();
                         "Update failed!".to_string()
                     }
-                    Ok(false) => "Update failed!".to_string(),
+                    Ok(false) => {
+                        crate::common::mark_update_failed_from_shared();
+                        "Update failed!".to_string()
+                    }
                     Ok(true) => match platform::update_me(false) {
                         Ok(_) => "Updated successfully!".to_string(),
                         Err(err) => {
                             log::error!("Failed with error: {err}");
+                            crate::common::mark_update_failed_from_shared();
                             "Update failed!".to_string()
                         }
                     },

@@ -611,8 +611,9 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
     // 更新后自愈：更新进程拉起客户端失败时会写 update-relaunch.pending，
-    // 服务每 5 秒重试一次，直到客户端进程真的存在。
+    // 服务定期重试；拉起放到独立线程，避免同步 sleep 阻塞 IPC 循环，重试有上限。
     let mut last_relaunch_check = Instant::now();
+    let mut relaunch_attempts = 0u32;
     loop {
         let sids: Vec<_> = get_available_sessions(false)
             .iter()
@@ -629,15 +630,28 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 }
             }
         }
-        if last_relaunch_check.elapsed() >= Duration::from_secs(5) {
+        if last_relaunch_check.elapsed() >= Duration::from_secs(30) {
             last_relaunch_check = Instant::now();
             if crate::platform::has_update_relaunch_pending() {
                 if crate::platform::is_client_running() {
                     crate::platform::clear_update_relaunch_pending();
+                    relaunch_attempts = 0;
+                } else if relaunch_attempts < 12 {
+                    relaunch_attempts += 1;
+                    log::info!(
+                        "update relaunch pending, scheduling client launch attempt {}",
+                        relaunch_attempts
+                    );
+                    std::thread::spawn(move || {
+                        crate::platform::launch_client_after_update();
+                    });
                 } else {
-                    log::info!("update relaunch pending, retrying client launch");
-                    crate::platform::launch_client_after_update();
+                    log::error!("update relaunch failed after repeated attempts, giving up");
+                    crate::platform::clear_update_relaunch_pending();
+                    relaunch_attempts = 0;
                 }
+            } else {
+                relaunch_attempts = 0;
             }
         }
         let res = timeout(super::SERVICE_INTERVAL, incoming.next()).await;
@@ -1972,6 +1986,14 @@ pub fn remove_custom_client_staging_dir(staging_dir: &Path) -> ResultType<bool> 
 //    (e.g., is a symlink or has invalid contents).
 // 3. Err if any unexpected error occurs during file operations.
 pub fn prepare_custom_client_update() -> ResultType<bool> {
+    // 服务端拉起更新器时会把自定义客户端的 APP_NAME 传进来；先应用它，
+    // get_install_info() 才能按自定义客户端注册表键找到安装目录和 custom.txt。
+    if let Ok(app_name) = std::env::var(crate::common::UPDATE_APP_NAME_ENV_KEY) {
+        let app_name = app_name.trim();
+        if !app_name.is_empty() {
+            *hbb_common::config::APP_NAME.write().unwrap() = app_name.to_owned();
+        }
+    }
     let custom_client_staging_dir = get_custom_client_staging_dir();
     let current_exe = std::env::current_exe()?;
     let current_exe_dir = current_exe
@@ -3482,7 +3504,10 @@ pub fn handle_custom_client_staging_dir_before_update(
             );
         }
     } else {
-        log::info!("No custom txt found to stage for update.");
+        bail!(
+            "No custom.txt found in {:?} to stage for custom client update.",
+            current_exe_dir
+        );
     }
 
     Ok(())
@@ -3490,7 +3515,7 @@ pub fn handle_custom_client_staging_dir_before_update(
 
 // Used for auto update and manual update in the main window.
 pub fn update_to(file: &str) -> ResultType<()> {
-    if file.ends_with(".exe") {
+    if file.to_lowercase().ends_with(".exe") {
         let custom_client_staging_dir = get_custom_client_staging_dir();
         if crate::is_custom_client() {
             handle_custom_client_staging_dir_before_update(&custom_client_staging_dir)?;
@@ -3504,7 +3529,7 @@ pub fn update_to(file: &str) -> ResultType<()> {
                 std::io::Error::last_os_error()
             );
         }
-    } else if file.ends_with(".msi") {
+    } else if file.to_lowercase().ends_with(".msi") {
         // msi 更新走静默安装（/qn）：不弹安装向导，msi 的 TerminateProcesses
         // 会自动关闭旧进程，安装完成后由 LaunchAppTray 启动新托盘。
         // 原先非静默（false）会弹出 msiexec UI 向导等待用户操作，

@@ -119,10 +119,17 @@ async fn start_hbbs_sync_async() {
     let mut last_sent: Option<Instant> = None;
     let mut info_uploaded = InfoUploaded::default();
     let mut sysinfo_ver = "".to_owned();
+    let mut last_heartbeat_url = String::new();
     loop {
         tokio::select! {
             _ = interval.tick() => {
                 let url = heartbeat_url();
+                if url != last_heartbeat_url {
+                    // 切换服务器（含切回公共服务器或清空配置）时先清掉上一个服务器的
+                    // hostname，避免旧名称残留到下一次心跳响应。
+                    set_server_hostname(None);
+                    last_heartbeat_url = url.clone();
+                }
                 let id = Config::get_id();
                 if url.is_empty() {
                     *PRO.lock().unwrap() = false;

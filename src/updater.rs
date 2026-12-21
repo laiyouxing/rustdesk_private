@@ -327,7 +327,12 @@ fn update_new_version(update_msi: bool, version: &str, file_path: &PathBuf) {
 }
 
 pub fn get_download_file_from_url(url: &str) -> Option<PathBuf> {
-    let filename = url.split('/').filter(|s| !s.is_empty()).last()?;
+    let filename = url
+        .split(|c| c == '?' || c == '#')
+        .next()?
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .last()?;
     // 统一以 `{app_name}_update_` 前缀命名，更新完成后可精确清理 temp 目录中的下载残留，
     // 不会误删其他文件。
     let prefix = format!("{}_update_", crate::get_app_name().to_lowercase());
