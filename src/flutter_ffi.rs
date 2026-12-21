@@ -2863,12 +2863,11 @@ pub fn main_get_common(key: String) -> String {
     } else if key == "server-hostname" {
         return crate::hbbs_http::sync::server_hostname();
     } else if key == "has-password-authed-remote-connection" {
-        let has = crate::server::AUTHED_CONNS
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| {
-                c.conn_type == crate::server::AuthConnType::Remote && c.password_authed
+        let has =
+            crate::ui_interface::has_password_authed_remote_connection().unwrap_or_else(|| {
+                crate::server::AUTHED_CONNS.lock().unwrap().iter().any(|c| {
+                    c.conn_type == crate::server::AuthConnType::Remote && c.password_authed
+                })
             });
         return has.to_string();
     } else if key == "has-gnome-shortcuts-inhibitor-permission" {

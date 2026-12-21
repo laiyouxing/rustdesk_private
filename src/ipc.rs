@@ -405,6 +405,7 @@ pub enum Data {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Whiteboard((String, crate::whiteboard::CustomEvent)),
     ControlPermissionsRemoteModify(Option<bool>),
+    HasPasswordAuthedRemoteConnection(Option<bool>),
     #[cfg(target_os = "windows")]
     FileTransferEnabledState(Option<bool>),
 }
@@ -941,6 +942,17 @@ async fn handle(data: Data, stream: &mut Connection) {
             allow_err!(
                 stream
                     .send(&Data::ControlPermissionsRemoteModify(state))
+                    .await
+            );
+        }
+        Data::HasPasswordAuthedRemoteConnection(_) => {
+            let has =
+                crate::server::AUTHED_CONNS.lock().unwrap().iter().any(|c| {
+                    c.conn_type == crate::server::AuthConnType::Remote && c.password_authed
+                });
+            allow_err!(
+                stream
+                    .send(&Data::HasPasswordAuthedRemoteConnection(Some(has)))
                     .await
             );
         }
