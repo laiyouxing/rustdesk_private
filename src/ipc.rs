@@ -977,6 +977,11 @@ async fn handle(data: Data, stream: &mut Connection) {
             #[cfg(windows)]
             {
                 let mut install_failed = false;
+                let marker_file = format!("{}.marker", file);
+                let marker = std::fs::read_to_string(&marker_file)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
                 if file.to_lowercase().ends_with(".msi") {
                     // 服务（Session 0）静默安装 msi：不依赖 msi 的 LaunchAppTray
                     // （会在服务会话启动托盘，用户桌面不可见），
@@ -990,13 +995,15 @@ async fn handle(data: Data, stream: &mut Connection) {
                     // 必须**等安装器结束**再启动客户端：原先用 spawn 后立即返回，
                     // 安装器还在替换文件时就去拉起 exe，经常拉到旧文件或直接失败，
                     // 结果是"更新完了但应用没起来、平台显示离线"。
-                    let status = std::process::Command::new(&file)
-                        .arg("--update")
-                        .env(
-                            crate::common::UPDATE_APP_NAME_ENV_KEY,
-                            crate::get_app_name(),
-                        )
-                        .status();
+                    let mut cmd = std::process::Command::new(&file);
+                    cmd.arg("--update").env(
+                        crate::common::UPDATE_APP_NAME_ENV_KEY,
+                        crate::get_app_name(),
+                    );
+                    if let Some(marker) = &marker {
+                        cmd.env(crate::common::UPDATE_MARKER_ENV_KEY, marker);
+                    }
+                    let status = cmd.status();
                     let exit_code = match &status {
                         Ok(s) => {
                             if s.success() {
@@ -1023,20 +1030,11 @@ async fn handle(data: Data, stream: &mut Connection) {
                     crate::platform::write_update_result(&file, exit_code, true);
                 }
                 if install_failed {
-                    let marker_file = format!("{}.marker", file);
-                    match std::fs::read_to_string(&marker_file) {
-                        Ok(marker) => {
-                            crate::common::mark_update_failed_with_marker(&marker);
-                            let _ = std::fs::remove_file(&marker_file);
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "update: failed to read marker file {}: {}",
-                                marker_file,
-                                e
-                            );
-                            crate::common::mark_update_failed_from_shared();
-                        }
+                    if let Some(marker) = marker {
+                        crate::common::mark_update_failed_with_marker(&marker);
+                        let _ = std::fs::remove_file(&marker_file);
+                    } else {
+                        log::warn!("update: no valid marker file {}", marker_file);
                     }
                 }
             }
@@ -1044,7 +1042,9 @@ async fn handle(data: Data, stream: &mut Connection) {
             {
                 if let Err(e) = crate::platform::update_to(&file) {
                     log::error!("Failed to install update: {}", e);
-                    crate::common::mark_update_failed_from_shared();
+                    crate::common::mark_update_failed_for_installer_path(std::path::Path::new(
+                        &file,
+                    ));
                 }
             }
         }

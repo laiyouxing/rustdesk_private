@@ -647,6 +647,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                     });
                 } else {
                     log::error!("update relaunch failed after repeated attempts, giving up");
+                    // 让迟到线程的 generation 过期，防止它在 pending 清掉后重新写回。
+                    UPDATE_RELAUNCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     crate::platform::clear_update_relaunch_pending();
                     relaunch_attempts = 0;
                 }
@@ -3459,7 +3461,20 @@ pub fn handle_custom_client_staging_dir_before_update(
         }
     }
 
-    let src_path = current_exe_dir.join("custom.txt");
+    let mut src_path = current_exe_dir.join("custom.txt");
+    if !src_path.exists() {
+        // 与 prepare_custom_client_update 保持一致：当前 exe 目录没有 custom.txt 时，
+        // 回退到安装目录查找，避免自定义客户端仅因运行目录不同被阻断更新。
+        let (_, _, _, install_exe) = get_install_info();
+        if let Some(install_custom_txt) = std::path::Path::new(&install_exe)
+            .parent()
+            .map(|dir| dir.join("custom.txt"))
+        {
+            if install_custom_txt.exists() {
+                src_path = install_custom_txt;
+            }
+        }
+    }
     if src_path.exists() {
         // Verify that custom.txt is not a symlink before copying
         let metadata = match std::fs::symlink_metadata(&src_path) {
@@ -3505,8 +3520,7 @@ pub fn handle_custom_client_staging_dir_before_update(
         }
     } else {
         bail!(
-            "No custom.txt found in {:?} to stage for custom client update.",
-            current_exe_dir
+            "No custom.txt found in current exe dir or install dir to stage for custom client update."
         );
     }
 
@@ -3592,7 +3606,23 @@ fn update_me_msi_impl(msi: &str, quiet: bool, launch_tray: bool) -> ResultType<(
 /// 服务（Session 0）静默安装 msi 后，在用户会话启动客户端托盘。
 /// msi 静默安装（/qn）时 LaunchApp 因 UILevel=2 不执行；
 /// LaunchAppTray 即使启动也会在服务会话（用户桌面不可见）。
+static UPDATE_RELAUNCH_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static UPDATE_RELAUNCH_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub fn launch_client_after_update() -> bool {
+    if UPDATE_RELAUNCH_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        log::debug!("launch_client_after_update: already in progress");
+        return false;
+    }
+    let generation = UPDATE_RELAUNCH_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let launched = launch_client_after_update_impl(generation);
+    UPDATE_RELAUNCH_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+    launched
+}
+
+fn launch_client_after_update_impl(generation: u64) -> bool {
     let (_, _, _, exe) = get_install_info();
     if !std::path::Path::new(&exe).exists() {
         log::error!("launch_client_after_update: exe not found: {}", exe);
@@ -3640,7 +3670,10 @@ pub fn launch_client_after_update() -> bool {
         }
     }
     // 三次都没起来：留标记，由服务循环继续重试（见 run_service）。
-    mark_update_relaunch_pending();
+    // 服务已经判定放弃后，迟到的线程不再把 pending 写回，避免绕过重试上限。
+    if UPDATE_RELAUNCH_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
+        mark_update_relaunch_pending();
+    }
     write_update_result(&exe, None, false);
     false
 }

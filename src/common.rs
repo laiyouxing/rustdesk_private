@@ -1728,7 +1728,11 @@ pub async fn pick_lan_relay(base_relay: &str) -> Option<String> {
 /// "{版本}|{下载地址}"，避免同一版本被反复下载安装形成重启循环。
 const FORCE_UPDATE_MARKER: &str = "force-update-marker";
 
-/// 跨 profile 共享的更新失败标记（放在安装目录，服务与用户进程都能读到）。
+/// 服务拉起 `--update` 时把安装器旁边的精确 marker 传进子进程环境，
+/// 避免安装器自举到临时路径后找不到 sidecar，或误用共享文件里的旧版本标记。
+pub const UPDATE_MARKER_ENV_KEY: &str = "RUSTDESK_UPDATE_MARKER";
+
+/// 跨 profile 共享的更新失败标记（固定放在公共 staging 目录，服务与用户进程都能读到）。
 const UPDATE_FAILED_FILE: &str = ".update-failed.marker";
 
 /// 安装失败后的退避时长：失败一次后 6 小时内不再重试同一个
@@ -1741,17 +1745,45 @@ fn update_failed_marker_prefix(marker: &str) -> String {
     format!("{}|failed@", marker)
 }
 
-fn update_failed_file_paths() -> Vec<std::path::PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            paths.push(dir.join(UPDATE_FAILED_FILE));
-        }
-    }
+fn update_failed_shared_path() -> std::path::PathBuf {
     #[cfg(windows)]
-    paths.push(crate::platform::get_custom_client_staging_dir().join(UPDATE_FAILED_FILE));
-    paths.push(Config::path(UPDATE_FAILED_FILE));
-    paths
+    {
+        crate::platform::get_custom_client_staging_dir().join(UPDATE_FAILED_FILE)
+    }
+    #[cfg(all(not(windows), not(any(target_os = "android", target_os = "ios"))))]
+    {
+        std::path::PathBuf::from("/tmp/.rustdesk-update-failed.marker")
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Config::path(UPDATE_FAILED_FILE)
+    }
+}
+
+fn write_marker_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("update.marker");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        nanos
+    ));
+    std::fs::write(&tmp, content)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn in_update_backoff(saved: &str, marker: &str) -> bool {
@@ -1769,43 +1801,59 @@ fn in_update_backoff(saved: &str, marker: &str) -> bool {
 fn mark_update_failed(marker: &str) {
     let failed = format!("{}{}", update_failed_marker_prefix(marker), now_secs());
     Config::set_option(FORCE_UPDATE_MARKER.to_owned(), failed.clone());
-    for path in update_failed_file_paths() {
-        if std::fs::write(&path, &failed).is_ok() {
-            break;
-        }
+    let path = update_failed_shared_path();
+    if let Err(e) = write_marker_atomic(&path, &failed) {
+        log::warn!(
+            "update: failed to write shared failure marker {:?}: {}",
+            path,
+            e
+        );
     }
 }
 
-/// 把当前更新 marker 写入共享位置，供安装失败后写失败时间戳。
+/// 安装失败时由更新进程调用：只认当前安装器旁边的 `.marker`（精确版本），
+/// 避免把共享文件里残留的旧版本标记错误地记到本次更新上。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn write_shared_update_marker(marker: &str) {
-    for path in update_failed_file_paths() {
-        if std::fs::write(&path, marker).is_ok() {
-            break;
-        }
-    }
-}
-
-/// 安装失败时由服务/更新进程调用：读共享 marker 并记录失败时间，保证
-/// 用户进程与服务进程（不同 profile）下一次检查都能看到退避。
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn mark_update_failed_from_shared() {
-    for path in update_failed_file_paths() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let raw = raw.trim();
+pub fn mark_update_failed_for_installer_path(path: &std::path::Path) {
+    let marker_file = format!("{}.marker", path.display());
+    match std::fs::read_to_string(&marker_file) {
+        Ok(raw) => {
             let marker = raw.split("|failed@").next().unwrap_or("").trim();
-            if !marker.is_empty() {
+            if marker.is_empty() {
+                log::warn!(
+                    "update: marker file {} is empty, skip failure backoff",
+                    marker_file
+                );
+            } else {
                 mark_update_failed(marker);
                 log::warn!("update: marked install failed for {}", marker);
-                return;
             }
         }
+        Err(e) => {
+            log::warn!(
+                "update: failed to read marker file {}: {}",
+                marker_file,
+                e
+            );
+        }
     }
-    let raw = Config::get_option(FORCE_UPDATE_MARKER);
-    let marker = raw.split("|failed@").next().unwrap_or("").trim();
-    if !marker.is_empty() {
-        mark_update_failed(marker);
-        log::warn!("update: marked install failed from local marker {}", marker);
+}
+
+/// `--update` 进程安装失败时调用：安装器自身就在下载文件路径，旁边的
+/// `.marker` 就是本次更新 marker。服务/用户进程失败时通过共享文件看到退避。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn mark_update_failed_from_current_exe() {
+    if let Ok(marker) = std::env::var(UPDATE_MARKER_ENV_KEY) {
+        let marker = marker.split("|failed@").next().unwrap_or("").trim();
+        if !marker.is_empty() {
+            mark_update_failed(marker);
+            log::warn!("update: marked install failed for {}", marker);
+            return;
+        }
+    }
+    match std::env::current_exe() {
+        Ok(exe) => mark_update_failed_for_installer_path(&exe),
+        Err(e) => log::warn!("update: failed to get current exe: {}", e),
     }
 }
 
@@ -1813,8 +1861,9 @@ pub fn mark_update_failed_from_shared() {
 /// `.marker` 文件）记录失败，并同步写共享文件供用户进程退避。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn mark_update_failed_with_marker(marker: &str) {
-    if !marker.trim().is_empty() {
-        mark_update_failed(marker.trim());
+    let marker = marker.split("|failed@").next().unwrap_or("").trim();
+    if !marker.is_empty() {
+        mark_update_failed(marker);
     }
 }
 
@@ -1824,11 +1873,10 @@ fn update_in_failed_backoff(marker: &str) -> bool {
     if in_update_backoff(&saved, marker) {
         return true;
     }
-    for path in update_failed_file_paths() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if in_update_backoff(raw.trim(), marker) {
-                return true;
-            }
+    let path = update_failed_shared_path();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if in_update_backoff(raw.trim(), marker) {
+            return true;
         }
     }
     false
@@ -2413,13 +2461,11 @@ async fn try_silent_update(
     }
     // 先落标记再交给安装器：安装会重启进程，重启后再次检查时凭标记跳过。
     Config::set_option(FORCE_UPDATE_MARKER.to_owned(), marker.to_owned());
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    write_shared_update_marker(marker);
     // 服务进程与 UI 进程使用不同的配置 profile，且用户进程通常无法写安装目录；
     // 安装器旁边的 marker 文件（用户可写、SYSTEM 可读）把 marker 传给服务进程，
-    // 失败时由服务写入安装目录的共享失败标记。
+    // 失败时由服务写入公共共享失败标记（不放二进制目录，避免两端路径不同）。
     let marker_file = format!("{}.marker", path_str);
-    if let Err(e) = std::fs::write(&marker_file, marker) {
+    if let Err(e) = write_marker_atomic(std::path::Path::new(&marker_file), marker) {
         log::debug!("silent update: write marker file {} failed: {}", marker_file, e);
     }
     // 优先通过服务 IPC 安装（Windows 上 SYSTEM 权限，无需 UAC 弹窗）；
