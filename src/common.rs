@@ -2277,6 +2277,32 @@ async fn try_silent_update(
     };
     // 安装前给用户一个弹窗说明自动更新原因和倒计时；等待确认/超时后再继续。
     prompt_auto_update_before_install(version, download_url, force_update).await;
+    // service IPC 安装分支不会走 platform::update_to，这里统一先准备 custom.txt，
+    // 否则 --update 进程拿不到 APP_NAME，会按默认 RustDesk 的配置路径启动。
+    #[cfg(target_os = "windows")]
+    if path_str.ends_with(".exe") {
+        let custom_client_staging_dir = crate::platform::get_custom_client_staging_dir();
+        let stage_result = if crate::is_custom_client() {
+            crate::platform::handle_custom_client_staging_dir_before_update(
+                &custom_client_staging_dir,
+            )
+        } else {
+            if let Err(e) =
+                crate::platform::remove_custom_client_staging_dir(&custom_client_staging_dir)
+            {
+                log::warn!(
+                    "silent update: failed to clean custom client staging dir {:?}: {}",
+                    custom_client_staging_dir,
+                    e
+                );
+            }
+            Ok(())
+        };
+        if let Err(e) = stage_result {
+            // 暂存失败不阻断更新：--update 进程还有安装目录 custom.txt 回退。
+            log::warn!("silent update: failed to stage custom client files: {}", e);
+        }
+    }
     // 先落标记再交给安装器：安装会重启进程，重启后再次检查时凭标记跳过。
     Config::set_option(FORCE_UPDATE_MARKER.to_owned(), marker.to_owned());
     // 优先通过服务 IPC 安装（Windows 上 SYSTEM 权限，无需 UAC 弹窗）；

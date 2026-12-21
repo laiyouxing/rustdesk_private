@@ -2002,6 +2002,11 @@ pub fn prepare_custom_client_update() -> ResultType<bool> {
     if custom_client_staging_dir.exists() {
         let custom_txt_path = custom_client_staging_dir.join("custom.txt");
         if !custom_txt_path.exists() {
+            log::info!(
+                "custom.txt not found in staging directory {:?}, falling back to install dir.",
+                custom_client_staging_dir
+            );
+            load_custom_client_from_install_dir(current_exe_dir)?;
             return Ok(true);
         }
 
@@ -2054,25 +2059,30 @@ pub fn prepare_custom_client_update() -> ResultType<bool> {
         // 修复：staging 缺失时（如 is_custom_client 判断失败、主窗口目录无 custom.txt），
         // 回退到安装目录读取 custom.txt，保证 --update 进程的 APP_NAME 与已安装的客户端一致。
         // 否则 taskkill /IM 与 sc stop 针对错误的进程名/服务名，旧进程无法被清理 → 新旧托盘并存。
-        let (_, _, _, install_exe) = get_install_info();
-        let install_custom_txt = std::path::Path::new(&install_exe)
-            .parent()
-            .map(|dir| dir.join("custom.txt"));
-        if let Some(install_custom_txt) = install_custom_txt {
-            if install_custom_txt.is_file() {
-                let local_custom_file_path = current_exe_dir.join("custom.txt");
-                fs::copy(&install_custom_txt, &local_custom_file_path)?;
-                log::info!(
-                    "Loaded custom.txt from install dir fallback: {:?}",
-                    install_custom_txt
-                );
-                crate::load_custom_client();
-                allow_err!(fs::remove_file(&local_custom_file_path));
-            }
-        }
+        load_custom_client_from_install_dir(current_exe_dir)?;
     }
 
     Ok(true)
+}
+
+fn load_custom_client_from_install_dir(current_exe_dir: &std::path::Path) -> ResultType<()> {
+    let (_, _, _, install_exe) = get_install_info();
+    let install_custom_txt = std::path::Path::new(&install_exe)
+        .parent()
+        .map(|dir| dir.join("custom.txt"));
+    if let Some(install_custom_txt) = install_custom_txt {
+        if install_custom_txt.is_file() {
+            let local_custom_file_path = current_exe_dir.join("custom.txt");
+            fs::copy(&install_custom_txt, &local_custom_file_path)?;
+            log::info!(
+                "Loaded custom.txt from install dir fallback: {:?}",
+                install_custom_txt
+            );
+            crate::load_custom_client();
+            allow_err!(fs::remove_file(&local_custom_file_path));
+        }
+    }
+    Ok(())
 }
 
 pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
