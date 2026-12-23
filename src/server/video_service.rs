@@ -970,7 +970,10 @@ fn get_encoder_config(
     #[cfg(feature = "vram")]
     Encoder::update(scrap::codec::EncodingUpdate::Check);
     // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
-    let keyframe_interval = if record { Some(240) } else { None };
+    // Periodic keyframes bound the recovery time when packet loss corrupts the
+    // reference frame chain (silent UDP loss may not trigger decoder errors).
+    // 60 frames is about 2s at 30fps; recording keeps a longer 8s GOP.
+    let keyframe_interval = if record { Some(240) } else { Some(60) };
     let negotiated_codec = Encoder::negotiated_codec();
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
