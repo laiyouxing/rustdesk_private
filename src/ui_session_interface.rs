@@ -1776,6 +1776,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn update_quality_status(&self, qs: QualityStatus);
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str, relay_server: &str);
     fn set_punch_status(&self, status: &str, info: &str);
+    fn set_reconnect_progress(&self, _attempt: u32, _max: u32) {}
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);
     fn job_done(&self, id: i32, file_num: i32);
@@ -2207,12 +2208,18 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     let mut first_attempt = true;
     loop {
         if !first_attempt {
+            if retry >= max_reconnects {
+                remote.notify_reconnect_exhausted();
+                break;
+            }
+            retry += 1;
             log::info!(
                 "Connection lost, auto-reconnect attempt #{}/{} (delay={:.1}s)",
-                retry + 1,
+                retry,
                 max_reconnects,
                 delay
             );
+            remote.set_reconnect_progress(retry, max_reconnects);
             // 标记为重连：Session::handle_login_error 据此区分"网络波动误报密码错误"，
             // 保留已保存的密码自动重试，避免反复弹"重新输入密码"；
             // 无密码/手动接收场景：重连时跳过"输入密码"弹框，直接发空密码由对端接受。
@@ -2236,20 +2243,14 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
             retry = 0;
             delay = 1.0;
             remote.reset_reconnect_state();
-        } else {
-            retry += 1;
         }
         // 文件传输会话：重连前落盘当前进度并清空内存任务，
         // 使新连接建立后通过 load_last_jobs 从磁盘按 file_num 自动续传，
         // 避免残留任务向全新的被控端连接发送数据块而被丢弃导致传输失败。
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         remote.prepare_file_jobs_for_reconnect().await;
-        // 连续 5 次重连都失败：明确告诉用户连接已断开，不再自动重连。
-        if retry > max_reconnects {
-            remote.notify_reconnect_exhausted();
-            break;
-        }
     }
+    remote.set_reconnect_progress(0, 0);
     let _ = remote.sync_jobs_status_to_local().await;
 }
 

@@ -767,6 +767,14 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn set_reconnect_progress(&self, attempt: u32, max: u32) {
+        self.push_event(
+            "reconnect_progress",
+            &[("attempt", &attempt.to_string()), ("max", &max.to_string())],
+            &[],
+        );
+    }
+
     fn set_fingerprint(&self, fingerprint: String) {
         self.push_event("fingerprint", &[("fingerprint", &fingerprint)], &[]);
     }

@@ -370,6 +370,8 @@ class FfiModel with ChangeNotifier {
             relayServer: evt['relay_server'] ?? '');
       } else if (name == 'punch_status') {
         updatePunchStatus(peerId, evt['status'] ?? '', evt['info'] ?? '');
+      } else if (name == 'reconnect_progress') {
+        handleReconnectProgress(evt, sessionId);
       } else if (name == 'switch_display') {
         // switch display is kept for backward compatibility
         handleSwitchDisplay(evt, sessionId, peerId);
@@ -1127,6 +1129,27 @@ class FfiModel with ChangeNotifier {
     dialogManager.dismissAll();
     dialogManager.showLoading(translate('Connecting...'),
         onCancel: closeConnection);
+  }
+
+  void handleReconnectProgress(
+      Map<String, dynamic> evt, SessionID sessionId) {
+    final target = parent.target;
+    if (target == null || target.wallMode) return;
+    final dialogManager = target.dialogManager;
+    final tag = '$sessionId-reconnect';
+    final attempt = int.tryParse(evt['attempt']?.toString() ?? '');
+    final max = int.tryParse(evt['max']?.toString() ?? '');
+    if (attempt == null || max == null || attempt <= 0 || max <= 0) {
+      dialogManager.dismissByTag(tag);
+      return;
+    }
+    // 重试期间只保留进度框，替换掉首次连接/手动重连留下的"Connecting..."等旧框。
+    // 同时取消上一轮错误弹框的自动重连定时器，避免与 Rust 自动重连并发发起。
+    _timer?.cancel();
+    _timer = null;
+    dialogManager.dismissAll();
+    dialogManager.showLoading('${translate('Reconnect')} ($attempt/$max)',
+        onCancel: closeConnection, tag: tag);
   }
 
   Future<void> showRelayHintDialog(

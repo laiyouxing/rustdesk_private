@@ -61,11 +61,6 @@ impl EncoderApi for VpxEncoder {
 
                 // https://www.webmproject.org/docs/encoder-parameters/
                 // default: c.rc_min_quantizer = 0, c.rc_max_quantizer = 63
-                // Let libvpx scale the encoded resolution down when CBR cannot
-                // keep up with the target bitrate, instead of only raising QP
-                // and producing large block artifacts on low-bandwidth links.
-                c.rc_resize_allowed = 1;
-
                 c.g_w = config.width;
                 c.g_h = config.height;
                 c.g_timebase.num = 1;

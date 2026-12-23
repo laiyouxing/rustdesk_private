@@ -227,6 +227,11 @@ impl<T: InvokeUiSession> Remote<T> {
             .msgbox("error", "Connection Error", "Connection lost", "");
     }
 
+    /// 通知 UI 当前自动重连进度；attempt/max 为 0 表示隐藏进度框。
+    pub fn set_reconnect_progress(&self, attempt: u32, max: u32) {
+        self.handler.ui_handler.set_reconnect_progress(attempt, max);
+    }
+
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
         // Reset per-connection state for auto-reconnect path.
         // User-initiated reconnect() clears peer_info via LoginConfigHandler,
