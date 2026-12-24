@@ -1,7 +1,10 @@
 // All update logic is disabled for custom builds.
 #![allow(dead_code)]
 
-use crate::{common::do_check_software_update, hbbs_http::{create_http_client_with_url, create_http_client}};
+use crate::{
+    common::{cleanup_old_update_files, do_check_software_update, get_download_file_from_url},
+    hbbs_http::{create_http_client, create_http_client_with_url},
+};
 use hbb_common::{bail, config, log, tls::TlsType, ResultType};
 use std::{
     io::Write,
@@ -323,64 +326,5 @@ fn update_new_version(update_msi: bool, version: &str, file_path: &PathBuf) {
             "Failed to convert the file path to string: {}",
             file_path.display()
         );
-    }
-}
-
-pub fn get_download_file_name(url: &str) -> Option<String> {
-    let filename = url
-        .split(|c| c == '?' || c == '#')
-        .next()?
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .last()?;
-    // 统一以 `{app_name}_update_` 前缀命名，更新完成后可精确清理 temp 目录中的下载残留，
-    // 不会误删其他文件。
-    let prefix = format!("{}_update_", crate::get_app_name().to_lowercase());
-    if !filename.contains('.') {
-        // Fallback: use a generic name when the URL has no recognizable filename.
-        // Android needs the .apk suffix so the package installer recognizes it.
-        #[cfg(target_os = "android")]
-        let fallback = "rustdesk_update.apk";
-        #[cfg(not(target_os = "android"))]
-        let fallback = "rustdesk_update.exe";
-        Some(format!("{}{}", prefix, fallback))
-    } else {
-        Some(format!("{}{}", prefix, filename))
-    }
-}
-
-pub fn get_download_file_from_url(url: &str) -> Option<PathBuf> {
-    Some(std::env::temp_dir().join(get_download_file_name(url)?))
-}
-
-/// 清理 temp 目录中本程序的历史更新下载残留文件。
-/// 文件名统一以 `{app_name}_update_` 前缀命名，不会误删其他文件。
-/// `keep` 非空时保留该文件（本次下载复用的缓存文件）。
-pub fn cleanup_old_update_files(keep: Option<&std::path::Path>) {
-    cleanup_old_update_files_in(&std::env::temp_dir(), keep);
-}
-
-/// 清理指定目录中本程序的历史更新下载残留文件。
-pub fn cleanup_old_update_files_in(dir: &std::path::Path, keep: Option<&std::path::Path>) {
-    let prefix = format!("{}_update_", crate::get_app_name().to_lowercase());
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if keep.map(|k| path == k).unwrap_or(false) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.to_lowercase().starts_with(&prefix) {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    match std::fs::remove_file(&path) {
-                        Ok(_) => log::info!("Cleaned up old update file: {:?}", path),
-                        Err(e) => log::debug!("Skip cleaning update file {:?}: {}", path, e),
-                    }
-                }
-            }
-        }
     }
 }

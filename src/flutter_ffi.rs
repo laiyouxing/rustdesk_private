@@ -2994,7 +2994,7 @@ pub fn main_set_common(_key: String, _value: String) {
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        use crate::updater::get_download_file_from_url;
+        use crate::common::get_download_file_from_url;
         if _key == "download-new-version" {
             let download_url = _value.clone();
             let event_key = "download-new-version".to_owned();
@@ -3060,7 +3060,7 @@ pub fn main_set_common(_key: String, _value: String) {
 
     #[cfg(target_os = "android")]
     {
-        use crate::updater::get_download_file_name;
+        use crate::common::get_download_file_name;
         if _key == "set-update-download-dir" {
             match ANDROID_UPDATE_DOWNLOAD_DIR.lock() {
                 Ok(mut dir) => *dir = Some(PathBuf::from(&_value)),
@@ -3087,7 +3087,7 @@ pub fn main_set_common(_key: String, _value: String) {
                         Ok(_) => {
                             let download_file = dir.join(file_name);
                             std::fs::remove_file(&download_file).ok();
-                            crate::updater::cleanup_old_update_files_in(&dir, Some(&download_file));
+                            crate::common::cleanup_old_update_files_in(&dir, Some(&download_file));
                             match crate::hbbs_http::downloader::download_file(
                                 download_url,
                                 Some(download_file),

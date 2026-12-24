@@ -2292,7 +2292,7 @@ async fn try_silent_update(
     version: &str,
     force_update: bool,
 ) -> bool {
-    let Some(file_path) = crate::updater::get_download_file_from_url(download_url) else {
+    let Some(file_path) = get_download_file_from_url(download_url) else {
         log::warn!("silent update: cannot derive file name from {}", download_url);
         return false;
     };
@@ -2302,7 +2302,7 @@ async fn try_silent_update(
         None => return false,
     };
     // 下载前清理历史更新下载残留（保留本次文件名对应的缓存文件）
-    crate::updater::cleanup_old_update_files(Some(&file_path));
+    cleanup_old_update_files(Some(&file_path));
     // 主地址失败则自动回落到 GitHub（或服务端下发的 fallback_url），两边互补。
     let mut resp = match client.get(download_url).send().await {
         Ok(r) if r.status().is_success() => Some(r),
@@ -2728,6 +2728,65 @@ pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
 #[inline]
 pub fn get_app_name() -> String {
     hbb_common::config::APP_NAME.read().unwrap().clone()
+}
+
+pub fn get_download_file_name(url: &str) -> Option<String> {
+    let filename = url
+        .split(|c| c == '?' || c == '#')
+        .next()?
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .last()?;
+    // 统一以 `{app_name}_update_` 前缀命名，更新完成后可精确清理 temp 目录中的下载残留，
+    // 不会误删其他文件。
+    let prefix = format!("{}_update_", get_app_name().to_lowercase());
+    if !filename.contains('.') {
+        // Fallback: use a generic name when the URL has no recognizable filename.
+        // Android needs the .apk suffix so the package installer recognizes it.
+        #[cfg(target_os = "android")]
+        let fallback = "rustdesk_update.apk";
+        #[cfg(not(target_os = "android"))]
+        let fallback = "rustdesk_update.exe";
+        Some(format!("{}{}", prefix, fallback))
+    } else {
+        Some(format!("{}{}", prefix, filename))
+    }
+}
+
+pub fn get_download_file_from_url(url: &str) -> Option<std::path::PathBuf> {
+    Some(std::env::temp_dir().join(get_download_file_name(url)?))
+}
+
+/// 清理 temp 目录中本程序的历史更新下载残留文件。
+/// 文件名统一以 `{app_name}_update_` 前缀命名，不会误删其他文件。
+/// `keep` 非空时保留该文件（本次下载复用的缓存文件）。
+pub fn cleanup_old_update_files(keep: Option<&std::path::Path>) {
+    cleanup_old_update_files_in(&std::env::temp_dir(), keep);
+}
+
+/// 清理指定目录中本程序的历史更新下载残留文件。
+pub fn cleanup_old_update_files_in(dir: &std::path::Path, keep: Option<&std::path::Path>) {
+    let prefix = format!("{}_update_", get_app_name().to_lowercase());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.map(|k| path == k).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.to_lowercase().starts_with(&prefix) {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    match std::fs::remove_file(&path) {
+                        Ok(_) => log::info!("Cleaned up old update file: {:?}", path),
+                        Err(e) => log::debug!("Skip cleaning update file {:?}: {}", path, e),
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[inline]
