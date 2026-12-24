@@ -507,7 +507,8 @@ impl<T: InvokeUiSession> Session<T> {
         if let Some(msg) = msg {
             self.send(Data::Message(msg));
         }
-        if value != "custom" {
+        let is_lan_balanced = value == "balanced" && self.lc.read().unwrap().is_lan;
+        if value != "custom" && !is_lan_balanced {
             let last_auto_fps = self.lc.read().unwrap().last_auto_fps;
             if last_auto_fps.unwrap_or(usize::MAX) >= 30 {
                 // non custom quality use 30 fps

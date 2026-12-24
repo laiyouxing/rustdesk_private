@@ -331,6 +331,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.handler
                     .set_connection_type(peer.is_secured(), direct, stream_type, &relay_server); // flutter -> connection_ready
                 self.handler.update_direct(Some(direct));
+                self.handler.update_lan(stream_type == "LAN");
                 // 注意：预打洞直连路径**不**在这里武装连通性看门狗。
                 // 那条路径的 Client::start 内部已经在直连流上做完 secure_connection
                 // （应用层双向密钥交换），失败会自己回退中继流程——等价于一次
@@ -1035,6 +1036,7 @@ impl<T: InvokeUiSession> Remote<T> {
         // 数据时做（见主循环 peer.next() 的 Ok 分支），否则一次假成功就把
         // 熔断器计数清零，看门狗超时又不记失败，导致无限重试打洞。
         self.handler.update_direct(Some(true));
+        self.handler.update_lan(false);
         self.handler
             .set_connection_type(peer.is_secured(), true, "UDP", relay_server);
         self.handler.set_punch_status("succeeded", "UDP");

@@ -208,6 +208,7 @@ impl Client {
     )> {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
+        interface.update_lan(false);
         interface.update_received(false);
         match Self::_start(peer, key, token, conn_type, interface.clone()).await {
             Err(err) => {
@@ -2273,6 +2274,8 @@ pub struct LoginConfigHandler {
     pub restarting_remote_device: bool,
     pub force_relay: bool,
     pub direct: Option<bool>,
+    /// 当前连接是否通过局域网直连（stream_type == "LAN"）。
+    pub is_lan: bool,
     pub received: bool,
     // 自动重连中：无密码/手动接收场景下跳过"输入密码"弹框，避免网络波动反复提示
     pub reconnecting: bool,
@@ -2829,7 +2832,12 @@ impl LoginConfigHandler {
             }
         }
         let q = self.image_quality.clone();
-        if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
+        if self.is_lan && q == "balanced" {
+            // 局域网直连带宽和 RTT 都充足：默认“平衡”画质自动提升到 100% 画质与 60fps，
+            // 让 4K 等高分辨率画面更清晰、操作更顺滑；用户手动选择的 Best/Low/Custom
+            // 画质保持不变。
+            self.set_lan_high_quality(&mut msg);
+        } else if let Some(q) = self.get_image_quality_enum(&q, ignore_default) {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();
@@ -3013,7 +3021,15 @@ impl LoginConfigHandler {
     /// * `value` - The image quality.
     pub fn save_image_quality(&mut self, value: String) -> Option<Message> {
         let mut res = None;
-        if let Some(q) = self.get_image_quality_enum(&value, false) {
+        if self.is_lan && value == "balanced" {
+            let mut opt = OptionMessage::new();
+            self.set_lan_high_quality(&mut opt);
+            let mut misc = Misc::new();
+            misc.set_option(opt);
+            let mut msg_out = Message::new();
+            msg_out.set_misc(misc);
+            res = Some(msg_out);
+        } else if let Some(q) = self.get_image_quality_enum(&value, false) {
             let mut misc = Misc::new();
             misc.set_option(OptionMessage {
                 image_quality: q.into(),
@@ -3027,6 +3043,20 @@ impl LoginConfigHandler {
         config.image_quality = value;
         self.save_config(config);
         res
+    }
+
+    /// 局域网直连时使用的画质增强选项（100% 画质、60fps）。
+    fn set_lan_high_quality(&self, msg: &mut OptionMessage) {
+        const LAN_IMAGE_QUALITY: i32 = 100;
+        const LAN_CUSTOM_FPS: i32 = 60;
+        msg.custom_image_quality = LAN_IMAGE_QUALITY << 8;
+        msg.custom_fps = LAN_CUSTOM_FPS;
+        *self.custom_fps.lock().unwrap() = Some(LAN_CUSTOM_FPS as _);
+        log::debug!(
+            "LAN direct connection: enable custom image quality {}% and {} fps",
+            LAN_IMAGE_QUALITY,
+            LAN_CUSTOM_FPS
+        );
     }
 
     pub fn save_trackpad_speed(&mut self, speed: i32) {
@@ -4313,6 +4343,10 @@ pub trait Interface: Send + Clone + 'static + Sized {
         self.get_lch().write().unwrap().direct = direct;
     }
 
+    fn update_lan(&self, lan: bool) {
+        self.get_lch().write().unwrap().is_lan = lan;
+    }
+
     fn update_received(&self, received: bool) {
         self.get_lch().write().unwrap().received = received;
     }
@@ -4724,6 +4758,23 @@ pub mod peer_online {
     #[cfg(test)]
     mod tests {
         use hbb_common::tokio;
+
+        #[test]
+        fn test_lan_balanced_image_quality_boost() {
+            let mut lc = crate::client::LoginConfigHandler::default();
+            lc.config.image_quality = "balanced".to_owned();
+
+            lc.is_lan = true;
+            let msg = lc.get_option_message(true).unwrap();
+            assert_eq!(msg.custom_image_quality, 100 << 8);
+            assert_eq!(msg.custom_fps, 60);
+            assert_eq!(*lc.custom_fps.lock().unwrap(), Some(60));
+
+            lc.is_lan = false;
+            let msg = lc.get_option_message(true).unwrap();
+            assert_eq!(msg.custom_image_quality, 0);
+            assert_eq!(msg.custom_fps, 0);
+        }
 
         #[tokio::test]
         async fn test_query_onlines() {
