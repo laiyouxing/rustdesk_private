@@ -37,6 +37,9 @@ lazy_static::lazy_static! {
     static ref TEXTURE_RENDER_KEY: Arc<AtomicI32> = Arc::new(AtomicI32::new(0));
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_UPDATE_DOWNLOAD_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 fn initialize(app_dir: &str, custom_client_config: &str) {
     flutter::async_tasks::start_flutter_async_runner();
     // `APP_DIR` is set in `main_get_data_dir_ios()` on iOS.
@@ -2925,7 +2928,20 @@ pub fn main_get_common(key: String) -> String {
                     "error:unsupported".to_owned()
                 };
             }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            #[cfg(target_os = "android")]
+            {
+                let arch = if cfg!(target_arch = "aarch64") {
+                    "aarch64"
+                } else if cfg!(target_arch = "arm") {
+                    "armv7"
+                } else if cfg!(target_arch = "x86_64") {
+                    "x86_64"
+                } else {
+                    "universal"
+                };
+                return format!("rustdesk-{_version}-{arch}.apk");
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
             {
                 "error:unsupported".to_owned()
             }
@@ -3039,6 +3055,57 @@ pub fn main_set_common(_key: String, _value: String) {
                     log::error!("Failed to get the new version file from url: {}", _value);
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        use crate::updater::get_download_file_name;
+        if _key == "set-update-download-dir" {
+            match ANDROID_UPDATE_DOWNLOAD_DIR.lock() {
+                Ok(mut dir) => *dir = Some(PathBuf::from(&_value)),
+                Err(e) => log::error!("Failed to set update download dir: {}", e),
+            }
+        } else if _key == "download-new-version" {
+            let download_url = _value.clone();
+            let event_key = "download-new-version".to_owned();
+            let data = if let Some(file_name) = get_download_file_name(&download_url) {
+                let dir = ANDROID_UPDATE_DOWNLOAD_DIR
+                    .lock()
+                    .ok()
+                    .and_then(|dir| dir.clone())
+                    .unwrap_or_else(|| config::Config::path(""));
+                match std::fs::create_dir_all(&dir) {
+                    Err(e) => HashMap::from([
+                        ("name", event_key.clone()),
+                        ("error", format!("Failed to create download dir: {}", e)),
+                    ]),
+                    Ok(_) => {
+                        let download_file = dir.join(file_name);
+                        std::fs::remove_file(&download_file).ok();
+                        match crate::hbbs_http::downloader::download_file(
+                            download_url,
+                            Some(download_file),
+                            Some(Duration::from_secs(3)),
+                        ) {
+                            Ok(id) => HashMap::from([("name", event_key.clone()), ("id", id)]),
+                            Err(e) => HashMap::from([
+                                ("name", event_key.clone()),
+                                ("error", e.to_string()),
+                            ]),
+                        }
+                    }
+                }
+            } else {
+                HashMap::from([
+                    ("name", event_key.clone()),
+                    ("error", "Invalid download url".to_string()),
+                ])
+            };
+            let _res = flutter::push_global_event(
+                flutter::APP_TYPE_MAIN,
+                serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
+            );
         }
     }
 

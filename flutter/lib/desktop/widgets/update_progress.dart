@@ -9,7 +9,9 @@ import 'package:url_launcher/url_launcher.dart';
 
 final _isExtracting = false.obs;
 
-void handleUpdate(String releasePageUrl) {
+void handleUpdate(String releasePageUrl,
+    {String? downloadDir,
+    Future<void> Function(String path)? onDownloaded}) {
   _isExtracting.value = false;
   String downloadUrl = releasePageUrl.contains('releases/tag')
       ? releasePageUrl.replaceAll('tag', 'download')
@@ -39,7 +41,14 @@ void handleUpdate(String releasePageUrl) {
             ? 'Preparing for installation ...'
             : 'Downloading {$appName}'))),
         content:
-            UpdateProgress(releasePageUrl, downloadUrl, downloadId, onCanceled)
+            UpdateProgress(releasePageUrl, downloadUrl, downloadId, onCanceled,
+                    downloadDir: downloadDir,
+                    onDownloaded: onDownloaded,
+                    onRetry: (downloadDir != null || onDownloaded != null)
+                        ? () => handleUpdate(releasePageUrl,
+                            downloadDir: downloadDir,
+                            onDownloaded: onDownloaded)
+                        : null)
                 .marginSymmetric(horizontal: 8)
                 .paddingOnly(top: 12),
         actions: [
@@ -68,9 +77,12 @@ class UpdateProgress extends StatefulWidget {
   final String downloadUrl;
   final SimpleWrapper downloadId;
   final SimpleWrapper onCanceled;
+  final String? downloadDir;
+  final Future<void> Function(String path)? onDownloaded;
+  final VoidCallback? onRetry;
   UpdateProgress(
       this.releasePageUrl, this.downloadUrl, this.downloadId, this.onCanceled,
-      {Key? key})
+      {Key? key, this.downloadDir, this.onDownloaded, this.onRetry})
       : super(key: key);
 
   @override
@@ -82,6 +94,7 @@ class UpdateProgressState extends State<UpdateProgress> {
   int? _totalSize;
   int _downloadedSize = 0;
   int _getDataFailedCount = 0;
+  String? _downloadedPath;
   final String _eventKeyDownloadNewVersion = 'download-new-version';
   final String _eventKeyExtractUpdateDmg = 'extract-update-dmg';
 
@@ -94,12 +107,21 @@ class UpdateProgressState extends State<UpdateProgress> {
     platformFFI.registerEventHandler(_eventKeyDownloadNewVersion,
         _eventKeyDownloadNewVersion, handleDownloadNewVersion,
         replace: true);
-    bind.mainSetCommon(key: 'download-new-version', value: widget.downloadUrl);
+    _startDownload();
     if (isMacOS) {
       platformFFI.registerEventHandler(_eventKeyExtractUpdateDmg,
           _eventKeyExtractUpdateDmg, handleExtractUpdateDmg,
           replace: true);
     }
+  }
+
+  Future<void> _startDownload() async {
+    if (widget.downloadDir != null) {
+      await bind.mainSetCommon(
+          key: 'set-update-download-dir', value: widget.downloadDir!);
+    }
+    await bind.mainSetCommon(
+        key: 'download-new-version', value: widget.downloadUrl);
   }
 
   @override
@@ -158,7 +180,11 @@ class UpdateProgressState extends State<UpdateProgress> {
 
     retry() {
       dialogManager.dismissAll();
-      handleUpdate(widget.releasePageUrl);
+      if (widget.onRetry != null) {
+        widget.onRetry!();
+      } else {
+        handleUpdate(widget.releasePageUrl);
+      }
     }
 
     final List<Widget> buttons = [
@@ -193,6 +219,10 @@ class UpdateProgressState extends State<UpdateProgress> {
             }
           } else if (key == 'downloaded_size') {
             _downloadedSize = value as int;
+          } else if (key == 'path') {
+            if (value != null) {
+              _downloadedPath = value.toString();
+            }
           } else if (key == 'error') {
             if (value != null) {
               err = value.toString();
@@ -219,7 +249,14 @@ class UpdateProgressState extends State<UpdateProgress> {
           _onError('The download file size is 0.');
         } else {
           setState(() {});
-          if (isMacOS) {
+          if (widget.onDownloaded != null) {
+            final path = _downloadedPath;
+            if (path == null || path.isEmpty) {
+              _onError('Downloaded file path is empty.');
+            } else {
+              widget.onDownloaded!(path);
+            }
+          } else if (isMacOS) {
             bind.mainSetCommon(
                 key: 'extract-update-dmg', value: widget.downloadUrl);
             _isExtracting.value = true;

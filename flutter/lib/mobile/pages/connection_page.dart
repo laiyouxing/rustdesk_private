@@ -4,8 +4,10 @@ import 'package:auto_size_text_field/auto_size_text_field.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
+import 'package:flutter_hbb/desktop/widgets/update_progress.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
@@ -130,6 +132,13 @@ class _ConnectionPageState extends State<ConnectionPage> {
               final bool isOfficialUrl = updateUrl.contains('rustdesk.com') ||
                   updateUrl.startsWith('https://github.com/rustdesk') ||
                   updateUrl.startsWith('http://github.com/rustdesk');
+              if (isAndroid && updateUrl.isNotEmpty) {
+                final downloadDir = (await getTemporaryDirectory()).path;
+                handleUpdate(updateUrl,
+                    downloadDir: downloadDir,
+                    onDownloaded: _installUpdateApk);
+                return;
+              }
               final Uri url;
               if (updateUrl.isNotEmpty && !isOfficialUrl) {
                 url = Uri.parse(updateUrl);
@@ -149,6 +158,21 @@ class _ConnectionPageState extends State<ConnectionPage> {
                 child: Text(translate('Download new version'),
                     style: const TextStyle(
                         color: Colors.white, fontWeight: FontWeight.bold))));
+  }
+
+  Future<void> _installUpdateApk(String path) async {
+    try {
+      final result = await platformFFI.invokeMethod('install_apk', path);
+      gFFI.dialogManager.dismissAll();
+      if (result != 'ok' && result != 'permission') {
+        msgBox(gFFI.sessionId, 'custom-nook-nocancel-hasclose-error', 'Error',
+            'Failed to install update: $result', '', gFFI.dialogManager);
+      }
+    } catch (e) {
+      gFFI.dialogManager.dismissAll();
+      msgBox(gFFI.sessionId, 'custom-nook-nocancel-hasclose-error', 'Error',
+          'Failed to install update: $e', '', gFFI.dialogManager);
+    }
   }
 
   /// UI for the remote ID TextField.

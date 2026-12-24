@@ -14,9 +14,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.ClipboardManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.util.Log
 import android.view.WindowManager
 import android.media.MediaCodecInfo
@@ -26,12 +28,14 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.util.DisplayMetrics
 import androidx.annotation.RequiresApi
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import com.hjq.permissions.XXPermissions
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import kotlin.concurrent.thread
 
 
@@ -46,6 +50,7 @@ class MainActivity : FlutterActivity() {
     private val channelTag = "mChannel"
     private val logTag = "mMainActivity"
     private var mainService: MainService? = null
+    private var pendingInstallApk: String? = null
 
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
@@ -73,6 +78,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        onResumeInstallApk()
         val inputPer = InputService.isOpen
         activity.runOnUiThread {
             flutterMethodChannel?.invokeMethod(
@@ -230,6 +236,13 @@ class MainActivity : FlutterActivity() {
                     rdClipboardManager?.syncClipboard(true)
                     result.success(true)
                 }
+                "install_apk" -> {
+                    if (call.arguments is String) {
+                        installApk(call.arguments as String, result)
+                    } else {
+                        result.success("invalid")
+                    }
+                }
                 GET_START_ON_BOOT_OPT -> {
                     val prefs = getSharedPreferences(KEY_SHARED_PREFERENCES, MODE_PRIVATE)
                     result.success(prefs.getBoolean(KEY_START_ON_BOOT_OPT, false))
@@ -278,6 +291,68 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+    }
+
+    private fun onResumeInstallApk() {
+        val path = pendingInstallApk ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            return
+        }
+        pendingInstallApk = null
+        try {
+            startInstallApk(path)
+        } catch (e: Exception) {
+            Log.e(logTag, "Failed to install apk: ${e.message}", e)
+        }
+    }
+
+    private fun installApk(path: String, result: MethodChannel.Result) {
+        val file = File(path)
+        val cacheDir = cacheDir.canonicalPath + File.separator
+        if (!file.exists() || !file.canonicalPath.startsWith(cacheDir)) {
+            result.success("invalid")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            pendingInstallApk = path
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+                result.success("permission")
+            } catch (e: Exception) {
+                pendingInstallApk = null
+                result.error("install_failed", e.message, null)
+            }
+            return
+        }
+        try {
+            startInstallApk(path)
+            result.success("ok")
+        } catch (e: Exception) {
+            result.error("install_failed", e.message, null)
+        }
+    }
+
+    private fun startInstallApk(path: String) {
+        val uri = FileProvider.getUriForFile(
+            this,
+            "$packageName.fileprovider",
+            File(path)
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
     }
 
     private fun setCodecInfo() {

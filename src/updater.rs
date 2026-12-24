@@ -326,7 +326,7 @@ fn update_new_version(update_msi: bool, version: &str, file_path: &PathBuf) {
     }
 }
 
-pub fn get_download_file_from_url(url: &str) -> Option<PathBuf> {
+pub fn get_download_file_name(url: &str) -> Option<String> {
     let filename = url
         .split(|c| c == '?' || c == '#')
         .next()?
@@ -336,12 +336,21 @@ pub fn get_download_file_from_url(url: &str) -> Option<PathBuf> {
     // 统一以 `{app_name}_update_` 前缀命名，更新完成后可精确清理 temp 目录中的下载残留，
     // 不会误删其他文件。
     let prefix = format!("{}_update_", crate::get_app_name().to_lowercase());
-    if filename.is_empty() || !filename.contains('.') {
-        // Fallback: use a generic name when the URL has no recognizable filename
-        Some(std::env::temp_dir().join(format!("{}rustdesk_update.exe", prefix)))
+    if !filename.contains('.') {
+        // Fallback: use a generic name when the URL has no recognizable filename.
+        // Android needs the .apk suffix so the package installer recognizes it.
+        #[cfg(target_os = "android")]
+        let fallback = "rustdesk_update.apk";
+        #[cfg(not(target_os = "android"))]
+        let fallback = "rustdesk_update.exe";
+        Some(format!("{}{}", prefix, fallback))
     } else {
-        Some(std::env::temp_dir().join(format!("{}{}", prefix, filename)))
+        Some(format!("{}{}", prefix, filename))
     }
+}
+
+pub fn get_download_file_from_url(url: &str) -> Option<PathBuf> {
+    Some(std::env::temp_dir().join(get_download_file_name(url)?))
 }
 
 /// 清理 temp 目录中本程序的历史更新下载残留文件。
