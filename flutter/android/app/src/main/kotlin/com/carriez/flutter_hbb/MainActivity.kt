@@ -104,9 +104,27 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        cleanupOldUpdateApks()
         if (_rdClipboardManager == null) {
             _rdClipboardManager = RdClipboardManager(getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             FFI.setClipboardManager(_rdClipboardManager!!)
+        }
+    }
+
+    private fun cleanupOldUpdateApks() {
+        try {
+            cacheDir.listFiles()?.forEach { file ->
+                if (file.isFile &&
+                    file.name.endsWith(".apk", ignoreCase = true) &&
+                    file.name.contains("_update_", ignoreCase = true)
+                ) {
+                    if (!file.delete()) {
+                        Log.w(logTag, "Failed to delete old update apk: ${file.name}")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(logTag, "Failed to cleanup old update apks: ${e.message}")
         }
     }
 

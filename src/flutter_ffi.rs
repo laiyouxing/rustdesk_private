@@ -3070,31 +3070,39 @@ pub fn main_set_common(_key: String, _value: String) {
             let download_url = _value.clone();
             let event_key = "download-new-version".to_owned();
             let data = if let Some(file_name) = get_download_file_name(&download_url) {
-                let dir = ANDROID_UPDATE_DOWNLOAD_DIR
+                match ANDROID_UPDATE_DOWNLOAD_DIR
                     .lock()
                     .ok()
                     .and_then(|dir| dir.clone())
-                    .unwrap_or_else(|| config::Config::path(""));
-                match std::fs::create_dir_all(&dir) {
-                    Err(e) => HashMap::from([
+                {
+                    None => HashMap::from([
                         ("name", event_key.clone()),
-                        ("error", format!("Failed to create download dir: {}", e)),
+                        ("error", "Update download dir not set".to_string()),
                     ]),
-                    Ok(_) => {
-                        let download_file = dir.join(file_name);
-                        std::fs::remove_file(&download_file).ok();
-                        match crate::hbbs_http::downloader::download_file(
-                            download_url,
-                            Some(download_file),
-                            Some(Duration::from_secs(3)),
-                        ) {
-                            Ok(id) => HashMap::from([("name", event_key.clone()), ("id", id)]),
-                            Err(e) => HashMap::from([
-                                ("name", event_key.clone()),
-                                ("error", e.to_string()),
-                            ]),
+                    Some(dir) => match std::fs::create_dir_all(&dir) {
+                        Err(e) => HashMap::from([
+                            ("name", event_key.clone()),
+                            ("error", format!("Failed to create download dir: {}", e)),
+                        ]),
+                        Ok(_) => {
+                            let download_file = dir.join(file_name);
+                            std::fs::remove_file(&download_file).ok();
+                            crate::updater::cleanup_old_update_files_in(&dir, Some(&download_file));
+                            match crate::hbbs_http::downloader::download_file(
+                                download_url,
+                                Some(download_file),
+                                Some(Duration::from_secs(3)),
+                            ) {
+                                Ok(id) => {
+                                    HashMap::from([("name", event_key.clone()), ("id", id)])
+                                }
+                                Err(e) => HashMap::from([
+                                    ("name", event_key.clone()),
+                                    ("error", e.to_string()),
+                                ]),
+                            }
                         }
-                    }
+                    },
                 }
             } else {
                 HashMap::from([

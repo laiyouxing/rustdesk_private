@@ -357,9 +357,13 @@ pub fn get_download_file_from_url(url: &str) -> Option<PathBuf> {
 /// 文件名统一以 `{app_name}_update_` 前缀命名，不会误删其他文件。
 /// `keep` 非空时保留该文件（本次下载复用的缓存文件）。
 pub fn cleanup_old_update_files(keep: Option<&std::path::Path>) {
+    cleanup_old_update_files_in(&std::env::temp_dir(), keep);
+}
+
+/// 清理指定目录中本程序的历史更新下载残留文件。
+pub fn cleanup_old_update_files_in(dir: &std::path::Path, keep: Option<&std::path::Path>) {
     let prefix = format!("{}_update_", crate::get_app_name().to_lowercase());
-    let dir = std::env::temp_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
