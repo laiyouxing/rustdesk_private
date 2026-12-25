@@ -4504,19 +4504,27 @@ pub async fn punch_udp(
 /// Serial over the hardcoded STUN server list; tries each one with timeouts.
 /// #4: Validates transaction ID in response.
 /// Multi-STUN concurrent query using an existing socket.
-/// Queries all 3 STUN servers in parallel and takes the first 2 replies.
-/// If they agree on the mapped address, uses it (high confidence).
-/// Otherwise falls back to the first reply (better than nothing).
-/// Query STUN servers concurrently on a shared (unconnected) socket.
+/// Queries all configured STUN servers in parallel and collects the distinct
+/// mapped addresses they report. A cone NAT normally returns one address;
+/// a symmetric/multi-egress NAT returns several, which gives the peer more
+/// useful port predictions.
 ///
 /// Sends a binding request to every server up front, then dispatches replies
 /// by transaction ID in a single recv loop. The previous implementation
 /// awaited each server's future in turn, so one dead server burned its full
 /// 2s timeout before the next server was even contacted.
-pub async fn stun_query_with_socket(socket: &UdpSocket) -> ResultType<(SocketAddr, String)> {
+pub async fn stun_query_multi_with_socket(
+    socket: &UdpSocket,
+) -> ResultType<Vec<(SocketAddr, String)>> {
     use hbb_common::rand::{self, Rng};
 
     const TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
+    // After the first valid reply arrives, give the other servers a short
+    // grace window to contribute their (possibly different) mapped address.
+    // Waiting for all 6s on dead/blocked STUN servers would needlessly slow
+    // the connection path.
+    const COLLECT_GRACE: Duration = Duration::from_millis(600);
+    const MAX_RESULTS: usize = 4;
 
     // 1. Fire a binding request at every STUN server (best effort per server).
     //    解析用 spawn_blocking：to_socket_addrs() 是同步阻塞 DNS，且这里是
@@ -4563,11 +4571,15 @@ pub async fn stun_query_with_socket(socket: &UdpSocket) -> ResultType<(SocketAdd
 
     // 2. Single recv loop; dispatch each reply by its transaction ID so
     //    interleaved responses from different servers are matched correctly.
-    let deadline = std::time::Instant::now() + TOTAL_TIMEOUT;
+    let hard_deadline = std::time::Instant::now() + TOTAL_TIMEOUT;
+    let mut first_reply_at: Option<std::time::Instant> = None;
     let mut results: Vec<(SocketAddr, String)> = Vec::new();
     let mut buf = vec![0u8; 4096];
-    while results.len() < 2 {
+    loop {
         let now = std::time::Instant::now();
+        let deadline = first_reply_at
+            .map(|t| (t + COLLECT_GRACE).min(hard_deadline))
+            .unwrap_or(hard_deadline);
         if now >= deadline {
             break;
         }
@@ -4597,9 +4609,11 @@ pub async fn stun_query_with_socket(socket: &UdpSocket) -> ResultType<(SocketAdd
             Ok(t) => t,
             Err(_) => continue,
         };
-        let Some(stun) = tx_map.get(&tx_id) else {
+        let Some(stun) = tx_map.remove(&tx_id) else {
             continue; // 非本次请求发出的响应（其他探测流量/旧请求）
         };
+        first_reply_at.get_or_insert_with(std::time::Instant::now);
+        let mut mapped: Option<SocketAddr> = None;
         let mut pos = 20;
         while pos + 4 <= n {
             let attr_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
@@ -4616,7 +4630,7 @@ pub async fn stun_query_with_socket(socket: &UdpSocket) -> ResultType<(SocketAdd
                 }
                 let ip =
                     std::net::Ipv4Addr::new(ip_bytes[0], ip_bytes[1], ip_bytes[2], ip_bytes[3]);
-                results.push((SocketAddr::from((ip, port)), stun.clone()));
+                mapped = Some(SocketAddr::from((ip, port)));
                 break;
             }
             pos += 4 + attr_len;
@@ -4624,11 +4638,26 @@ pub async fn stun_query_with_socket(socket: &UdpSocket) -> ResultType<(SocketAdd
                 pos += 4 - (attr_len % 4);
             }
         }
+        if let Some(addr) = mapped {
+            if !results.iter().any(|(a, _)| *a == addr) {
+                results.push((addr, stun));
+                if results.len() >= MAX_RESULTS {
+                    break;
+                }
+            }
+        }
+        if tx_map.is_empty() {
+            break;
+        }
     }
     if results.is_empty() {
         bail!("All STUN servers failed");
     }
-    // 两台以上一致即高置信；不一致时信任第一台（与旧实现一致）
+    Ok(results)
+}
+
+pub async fn stun_query_with_socket(socket: &UdpSocket) -> ResultType<(SocketAddr, String)> {
+    let mut results = stun_query_multi_with_socket(socket).await?;
     Ok(results.remove(0))
 }
 
@@ -4820,21 +4849,43 @@ pub async fn create_punch_socket_v4() -> ResultType<Arc<tokio::net::UdpSocket>> 
 ///
 /// 全程使用未 connect 模式（send_to/recv_from，靠 txid 匹配响应）：connect
 /// 会锁定对端，之后既无法再向其它服务器探测，打洞前也必须先切目标。
+#[derive(Clone, Debug)]
+pub struct PunchMapped {
+    pub primary: SocketAddr,
+    pub delta: i32,
+    /// 其它 STUN 服务器观察到的映射地址（锥形 NAT 下为空/相同，对称 NAT 或
+    /// 多出口 NAT 下为不同端口/IP）。上报给对端作为额外候选与预测依据。
+    pub alternates: Vec<SocketAddr>,
+}
+
+async fn stun_probe_mappings(socket: &tokio::net::UdpSocket) -> ResultType<PunchMapped> {
+    let results = stun_query_multi_with_socket(socket).await?;
+    let Some((primary, _)) = results.first() else {
+        bail!("All STUN servers failed");
+    };
+    let primary = *primary;
+    let mut alternates = Vec::new();
+    for (addr, _) in results.iter().skip(1) {
+        if *addr != primary && !alternates.contains(addr) {
+            alternates.push(*addr);
+        }
+    }
+    let delta = alternates
+        .first()
+        .map(|a| a.port() as i32 - primary.port() as i32)
+        .unwrap_or(0);
+    Ok(PunchMapped {
+        primary,
+        delta,
+        alternates,
+    })
+}
+
 pub async fn stun_probe_with_delta(
     socket: &tokio::net::UdpSocket,
 ) -> ResultType<(SocketAddr, i32)> {
-    let (addr, _) = stun_query_with_socket(socket).await?;
-    let servers = get_stun_servers_v4();
-    let alt = match servers.get(1).or_else(|| servers.first()) {
-        Some(s) => s,
-        None => return Ok((addr, 0)),
-    };
-    if let Ok((alt_res, _)) = stun_query_single_server(socket, alt).await {
-        if alt_res != addr {
-            return Ok((addr, alt_res.port() as i32 - addr.port() as i32));
-        }
-    }
-    Ok((addr, 0))
+    let mapped = stun_probe_mappings(socket).await?;
+    Ok((mapped.primary, mapped.delta))
 }
 
 // ===== 进程级共享打洞 socket + STUN 映射缓存 =====
@@ -4878,8 +4929,8 @@ lazy_static::lazy_static! {
         hbb_common::tokio::sync::Mutex::new(());
 }
 
-// (映射地址, 对称 delta, 探测时间)
-static SHARED_PUNCH_MAPPED: std::sync::Mutex<Option<(SocketAddr, i32, std::time::Instant)>> =
+// (主映射 + 所有观察到的映射, 探测时间)
+static SHARED_PUNCH_MAPPED: std::sync::Mutex<Option<(PunchMapped, std::time::Instant)>> =
     std::sync::Mutex::new(None);
 // 上次上报时间（附带上报在此窗口内跳过，避免反复打 API）
 static LAST_PUNCH_REPORT_AT: std::sync::Mutex<Option<std::time::Instant>> =
@@ -4962,10 +5013,14 @@ pub async fn ensure_shared_punch_socket_v6() -> ResultType<Arc<tokio::net::UdpSo
 
 /// 读取缓存的 STUN 映射（TTL 内有效）。
 pub fn cached_punch_mapped() -> Option<(SocketAddr, i32)> {
+    cached_punch_mappings().map(|m| (m.primary, m.delta))
+}
+
+fn cached_punch_mappings() -> Option<PunchMapped> {
     let g = SHARED_PUNCH_MAPPED.lock().ok()?;
-    g.as_ref().and_then(|(a, d, t)| {
+    g.as_ref().and_then(|(m, t)| {
         if t.elapsed() < PUNCH_MAPPED_TTL {
-            Some((*a, *d))
+            Some(m.clone())
         } else {
             None
         }
@@ -4975,9 +5030,20 @@ pub fn cached_punch_mapped() -> Option<(SocketAddr, i32)> {
 /// 读取缓存的映射（不看 TTL）：仅供"是否变化"的比较使用。
 /// 直接用 cached_punch_mapped() 判断变化是错的——探测间隔 >= TTL 时缓存必然
 /// 已过期，每次都会被判成"变化"而重复 HTTP 上报。
-fn cached_punch_mapped_any_ttl() -> Option<(SocketAddr, i32)> {
+fn cached_punch_mappings_any_ttl() -> Option<PunchMapped> {
     let g = SHARED_PUNCH_MAPPED.lock().ok()?;
-    g.as_ref().map(|(a, d, _)| (*a, *d))
+    g.as_ref().map(|(m, _)| m.clone())
+}
+
+fn punch_mapping_changed(prev: &PunchMapped, next: &PunchMapped) -> bool {
+    if prev.primary != next.primary || prev.delta != next.delta {
+        return true;
+    }
+    let mut a = prev.alternates.clone();
+    let mut b = next.alternates.clone();
+    a.sort();
+    b.sort();
+    a != b
 }
 
 /// 作废映射缓存（网络切换时调用）：下次 ensure_punch_mapped 会重新 STUN
@@ -4998,8 +5064,8 @@ pub fn invalidate_punch_mapped_cache() {
 /// 连接就发生在已有直连会话期间，跳过会让它拿不到本地映射而无法打洞。
 /// 探测期间可能零星抢走活动会话的一两个报文，但 KCP 本身可靠重传，代价可忽略；
 /// 真正需要避免的是"长时间周期性探测"（看门狗），那个才在忙时跳过。
-pub async fn ensure_punch_mapped() -> Option<(SocketAddr, i32)> {
-    if let Some(c) = cached_punch_mapped() {
+async fn ensure_punch_mappings() -> Option<PunchMapped> {
+    if let Some(c) = cached_punch_mappings() {
         return Some(c);
     }
     let sock = ensure_shared_punch_socket().await.ok()?;
@@ -5009,22 +5075,34 @@ pub async fn ensure_punch_mapped() -> Option<(SocketAddr, i32)> {
     }
     // 单飞：等锁期间别人可能已经探测并写好缓存
     let _guard = PUNCH_PROBE_LOCK.lock().await;
-    if let Some(c) = cached_punch_mapped() {
+    if let Some(c) = cached_punch_mappings() {
         return Some(c);
     }
-    match stun_probe_with_delta(&sock).await {
-        Ok((addr, delta)) => {
+    match stun_probe_mappings(&sock).await {
+        Ok(mapped) => {
+            log::info!(
+                "punch: shared socket mapped addr {} (delta {}, alt {})",
+                mapped.primary,
+                mapped.delta,
+                mapped.alternates.len()
+            );
+            let result = mapped.clone();
             if let Ok(mut g) = SHARED_PUNCH_MAPPED.lock() {
-                *g = Some((addr, delta, std::time::Instant::now()));
+                *g = Some((mapped, std::time::Instant::now()));
             }
-            log::info!("punch: shared socket mapped addr {} (delta {})", addr, delta);
-            Some((addr, delta))
+            Some(result)
         }
         Err(e) => {
             log::debug!("ensure_punch_mapped: STUN failed: {:?}", e);
             None
         }
     }
+}
+
+pub async fn ensure_punch_mapped() -> Option<(SocketAddr, i32)> {
+    ensure_punch_mappings()
+        .await
+        .map(|m| (m.primary, m.delta))
 }
 
 /// 上报节流：`PUNCH_REPORT_THROTTLE` 内已上报过返回 true（调用方跳过本次上报）。
@@ -5089,29 +5167,31 @@ pub async fn punch_mapped_watchdog() {
         // 再取一次这把锁，tokio::Mutex 不可重入，必须在这里就释放。
         let probe_res = {
             let _probe = PUNCH_PROBE_LOCK.lock().await;
-            stun_probe_with_delta(&sock).await
+            stun_probe_mappings(&sock).await
         };
-        let Ok((addr, delta)) = probe_res else {
+        let Ok(mapped) = probe_res else {
             continue;
         };
         // 与缓存比较时不能走 cached_punch_mapped()：它带 TTL 过滤，一旦探测
         // 间隔 >= TTL，缓存必然已过期，每轮都会被误判成"变化"而重复上报。
         // 直接读底层缓存比较最稳（探测间隔就是 refresh 间隔，不存在这个陷阱）。
-        let changed = match cached_punch_mapped_any_ttl() {
-            Some((a, d)) => a != addr || d != delta,
+        let changed = match cached_punch_mappings_any_ttl() {
+            Some(prev) => punch_mapping_changed(&prev, &mapped),
             None => true,
         };
+        let (addr, delta, alt_count) = (mapped.primary, mapped.delta, mapped.alternates.len());
         // 无论是否变化都刷新缓存时间戳（保证连接时缓存是热的）
         if let Ok(mut g) = SHARED_PUNCH_MAPPED.lock() {
-            *g = Some((addr, delta, std::time::Instant::now()));
+            *g = Some((mapped, std::time::Instant::now()));
         }
         if !changed {
             continue; // 未变化：零 HTTP 请求
         }
         log::info!(
-            "punch watchdog: mapped addr changed to {} (delta {}), reporting",
+            "punch watchdog: mapped addr changed to {} (delta {}, alt {}), reporting",
             addr,
-            delta
+            delta,
+            alt_count
         );
         report_own_addrs_inner().await;
     }
@@ -5119,13 +5199,12 @@ pub async fn punch_mapped_watchdog() {
 
 /// 实际执行一次上报（绕过节流；映射变化/网络切换时必须让对端尽快知道）。
 pub async fn report_own_addrs_inner() -> bool {
-    let known_mapped = ensure_punch_mapped().await;
-    let Some((primary, _)) = known_mapped else {
+    let Some(known_mapped) = ensure_punch_mappings().await else {
         return false;
     };
     // known_mapped 已知时不需要 socket：传 None 会白白再 bind 一个 UDP socket
     // （还会重复抢 UPnP 本地端口）。socket 仅用于"现场探测 STUN"。
-    let (addrs, meta) = collect_punch_addrs(None, Some((primary, 0))).await;
+    let (addrs, meta) = collect_punch_addrs(None, Some(known_mapped)).await;
     if addrs.is_empty() {
         return false;
     }
@@ -5182,17 +5261,105 @@ fn get_direct_access_port() -> u16 {
 /// `known_mapped` 传入已知映射（启动时已探测并缓存）时**跳过 STUN**——这就是
 /// “打开软件即就绪”的关键：连接时不再现场花 1-4s 探测。为 None 时才探测。
 /// `socket` 传入时复用它做 STUN（保证探测到的映射与后续打洞同一个 socket）。
+fn append_stun_mapped_addrs(
+    addrs: &mut Vec<crate::hbbs_http::punch_exchange::PunchAddr>,
+    mapped: &PunchMapped,
+) {
+    use crate::hbbs_http::punch_exchange::{
+        PunchAddr, KIND_STUN_ALT, KIND_STUN_PRIMARY, PRIO_STUN_ALT, PRIO_STUN_PRIMARY,
+    };
+    addrs.push(PunchAddr::new(
+        mapped.primary.to_string(),
+        "udp",
+        KIND_STUN_PRIMARY,
+        PRIO_STUN_PRIMARY,
+        0,
+    ));
+    for alt in &mapped.alternates {
+        if *alt == mapped.primary || addrs.iter().any(|a| a.addr == alt.to_string()) {
+            continue;
+        }
+        addrs.push(PunchAddr::new(
+            alt.to_string(),
+            "udp",
+            KIND_STUN_ALT,
+            PRIO_STUN_ALT,
+            alt.port() as i32 - mapped.primary.port() as i32,
+        ));
+    }
+}
+
+/// 根据对端上报的地址与 NAT 类型，生成 v4 UDP 打洞目标顺序及 IPv6 候选。
+/// 控制器与主机端共用，避免两边策略漂移：
+/// - 所有可用 UDP 地址按优先级原样纳入；
+/// - 带 delta 的地址追加预测端口；
+/// - 对端疑似对称 NAT 或观察到 delta 时，对前 3 个目标补 ±1/±2 的端口窗口。
+pub fn plan_punch_targets(
+    peer_addrs: &[crate::hbbs_http::punch_exchange::PunchAddr],
+    peer_symmetric: bool,
+) -> (Vec<SocketAddr>, Option<SocketAddr>) {
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    let mut peer_v6: Option<SocketAddr> = None;
+    let mut saw_delta = false;
+    for a in peer_addrs {
+        if !a.is_udp() {
+            continue;
+        }
+        let Ok(sa) = a.addr.parse::<SocketAddr>() else {
+            continue;
+        };
+        if is_unusable_punch_addr(&sa) {
+            continue;
+        }
+        if sa.is_ipv6() {
+            if peer_v6.is_none() {
+                peer_v6 = Some(sa);
+            }
+            continue;
+        }
+        if !targets.contains(&sa) {
+            targets.push(sa);
+        }
+        if a.delta != 0 {
+            saw_delta = true;
+            let p = sa.port() as i32 + a.delta;
+            if (1..=65535).contains(&p) {
+                let mut t = sa;
+                t.set_port(p as u16);
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+        }
+    }
+    if peer_symmetric || saw_delta {
+        let base: Vec<SocketAddr> = targets.iter().take(3).cloned().collect();
+        for b in base {
+            for off in [-2i32, -1, 1, 2] {
+                let p = b.port() as i32 + off;
+                if (1..=65535).contains(&p) {
+                    let mut t = b;
+                    t.set_port(p as u16);
+                    if !targets.contains(&t) {
+                        targets.push(t);
+                    }
+                }
+            }
+        }
+    }
+    (targets, peer_v6)
+}
+
 pub async fn collect_punch_addrs(
     socket: Option<&Arc<tokio::net::UdpSocket>>,
-    known_mapped: Option<(SocketAddr, i32)>,
+    known_mapped: Option<PunchMapped>,
 ) -> (
     Vec<crate::hbbs_http::punch_exchange::PunchAddr>,
     crate::hbbs_http::punch_exchange::PunchMeta,
 ) {
     use crate::hbbs_http::punch_exchange::{
-        PunchAddr, PunchMeta, KIND_LAN, KIND_LAST_SUCCESS, KIND_STUN_ALT, KIND_STUN_PRIMARY,
-        KIND_TCP, KIND_V6, PRIO_LAN, PRIO_LAST_SUCCESS, PRIO_STUN_ALT, PRIO_STUN_PRIMARY,
-        PRIO_TCP, PRIO_V6,
+        PunchAddr, PunchMeta, KIND_LAN, KIND_LAST_SUCCESS, KIND_TCP, KIND_V6, PRIO_LAN,
+        PRIO_LAST_SUCCESS, PRIO_TCP, PRIO_V6,
     };
 
     let mut addrs: Vec<PunchAddr> = Vec::new();
@@ -5232,44 +5399,15 @@ pub async fn collect_punch_addrs(
         _ => None,
     };
     match known_mapped {
-        Some((primary, _delta)) => {
-            primary_ip = Some(primary.ip());
-            addrs.push(PunchAddr::new(
-                primary.to_string(),
-                "udp",
-                KIND_STUN_PRIMARY,
-                PRIO_STUN_PRIMARY,
-                0,
-            ));
+        Some(mapped) => {
+            primary_ip = Some(mapped.primary.ip());
+            append_stun_mapped_addrs(&mut addrs, &mapped);
         }
         None => {
             if let Some(sock) = sock {
-                if let Ok((primary, _)) = stun_query_with_socket(sock).await {
-                    primary_ip = Some(primary.ip());
-                    addrs.push(PunchAddr::new(
-                        primary.to_string(),
-                        "udp",
-                        KIND_STUN_PRIMARY,
-                        PRIO_STUN_PRIMARY,
-                        0,
-                    ));
-                    // 备 STUN：对称 NAT 下不同目的地址的映射不同，对端可一并尝试
-                    let servers = get_stun_servers_v4();
-                    let alt_srv = servers.get(1).or_else(|| servers.first());
-                    if let Some(alt_srv) = alt_srv {
-                        if let Ok((alt_res, _)) = stun_query_single_server(sock, alt_srv).await {
-                            if alt_res != primary {
-                                let delta = alt_res.port() as i32 - primary.port() as i32;
-                                addrs.push(PunchAddr::new(
-                                    alt_res.to_string(),
-                                    "udp",
-                                    KIND_STUN_ALT,
-                                    PRIO_STUN_ALT,
-                                    delta,
-                                ));
-                            }
-                        }
-                    }
+                if let Ok(mapped) = stun_probe_mappings(sock).await {
+                    primary_ip = Some(mapped.primary.ip());
+                    append_stun_mapped_addrs(&mut addrs, &mapped);
                 }
             }
         }
@@ -5389,7 +5527,7 @@ pub async fn punch_direct_via_api(
     //    缓存过期或缺失时才探测（ensure_punch_mapped 内部处理）。
     //    顺序：先探测/收集，再申领共享 socket 使用权——提前申领会让我们
     //    自己的探测被"socket 忙"判断挡掉。
-    let known_mapped = ensure_punch_mapped().await;
+    let known_mapped = ensure_punch_mappings().await;
     let (my_addrs, my_meta) = collect_punch_addrs(Some(&socket_v4), known_mapped).await;
     if my_addrs.is_empty() {
         bail!("punch_direct_via_api: no local punch address");
@@ -5506,55 +5644,7 @@ pub async fn punch_direct_via_api(
     //    - UDP 类地址全部纳入（**IPv6 除外**：v4 共享 socket 无法 send_to v6 目标，
     //      若混进来会占掉前面 idx<2 的 8s 高优先槽位而必然失败，反而压低 v4 成功率；
     //      v6 走下面独立的 IPv6 快速通道）
-    let mut targets: Vec<SocketAddr> = Vec::new();
-    // 对端公网 IPv6（取第一个可用）——用于 v6 直连快速通道
-    let mut peer_v6: Option<SocketAddr> = None;
-    for a in &peer_addrs {
-        if !a.is_udp() {
-            continue;
-        }
-        let Ok(sa) = a.addr.parse::<SocketAddr>() else {
-            continue;
-        };
-        if is_unusable_punch_addr(&sa) {
-            continue;
-        }
-        if sa.is_ipv6() {
-            if peer_v6.is_none() {
-                peer_v6 = Some(sa);
-            }
-            continue;
-        }
-        if !targets.contains(&sa) {
-            targets.push(sa);
-        }
-        if peer_symmetric && a.delta != 0 {
-            let p = sa.port() as i32 + a.delta;
-            if (1..=65535).contains(&p) {
-                let mut t = sa;
-                t.set_port(p as u16);
-                if !targets.contains(&t) {
-                    targets.push(t);
-                }
-            }
-        }
-    }
-    // 对称 NAT 下对前几个主要地址补充 ±1/±2 的小幅漂移（映射可能逐目的微增）
-    if peer_symmetric {
-        let base: Vec<SocketAddr> = targets.iter().take(3).cloned().collect();
-        for b in base {
-            for off in [-2i32, -1, 1, 2] {
-                let p = b.port() as i32 + off;
-                if (1..=65535).contains(&p) {
-                    let mut t = b;
-                    t.set_port(p as u16);
-                    if !targets.contains(&t) {
-                        targets.push(t);
-                    }
-                }
-            }
-        }
-    }
+    let (targets, peer_v6) = plan_punch_targets(&peer_addrs, peer_symmetric);
     if targets.is_empty() && peer_v6.is_none() {
         bail!("punch_direct_via_api: no usable peer UDP target");
     }
@@ -5635,7 +5725,7 @@ pub async fn punch_direct_via_api(
             if sock.send_to(&[], target).await.is_err() {
                 break;
             }
-            let remain_ms = total_deadline
+            let remain_ms = target_deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
             let round_ms = PUNCH_ROUND_MS.min(remain_ms.max(500));
@@ -7946,6 +8036,41 @@ mod tests {
             let times2: HashSet<u128> = HashSet::from_iter(times.clone());
             assert_eq!(times.len(), times2.len(), "test: {}", i);
         }
+    }
+
+    #[test]
+    fn test_plan_punch_targets() {
+        use crate::hbbs_http::punch_exchange::PunchAddr;
+
+        let addrs = vec![
+            PunchAddr::new("1.2.3.4:40000".to_string(), "udp", "stun_primary", 80, 10),
+            PunchAddr::new("5.6.7.8:41000".to_string(), "udp", "stun_alt", 60, 0),
+            PunchAddr::new("9.9.9.9:21118".to_string(), "tcp", "tcp", 10, 0),
+            PunchAddr::new("[2001:db8::1]:5000".to_string(), "udp6", "v6", 30, 0),
+        ];
+        let (targets, v6) = plan_punch_targets(&addrs, false);
+        let predicted: SocketAddr = "1.2.3.4:40010".parse().unwrap();
+        assert!(targets.contains(&predicted), "delta prediction missing");
+        // 观察到了 delta，即按对称 NAT 处理，对前三个目标补 ±1/±2
+        let drift: SocketAddr = "1.2.3.4:40001".parse().unwrap();
+        assert!(targets.contains(&drift), "symmetric drift window missing");
+        let alt_drift: SocketAddr = "5.6.7.8:40998".parse().unwrap();
+        assert!(targets.contains(&alt_drift), "alt address drift missing");
+        assert!(!targets.contains(&"9.9.9.9:21118".parse::<SocketAddr>().unwrap()));
+        assert_eq!(v6, Some("[2001:db8::1]:5000".parse::<SocketAddr>().unwrap()));
+
+        let plain = vec![PunchAddr::new(
+            "1.2.3.4:40000".to_string(),
+            "udp",
+            "stun_primary",
+            80,
+            0,
+        )];
+        let (targets, _) = plan_punch_targets(&plain, false);
+        assert_eq!(targets, vec!["1.2.3.4:40000".parse::<SocketAddr>().unwrap()]);
+        let (targets, _) = plan_punch_targets(&plain, true);
+        assert!(targets.contains(&"1.2.3.4:39998".parse::<SocketAddr>().unwrap()));
+        assert!(targets.contains(&"1.2.3.4:40002".parse::<SocketAddr>().unwrap()));
     }
 
     #[test]

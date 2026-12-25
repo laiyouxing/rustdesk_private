@@ -1028,7 +1028,13 @@ async fn direct_server(server: ServerPtr) {
                         e.addrs.len()
                     );
                     let server = server.clone();
-                    tokio::spawn(punch_inbound_once(server, e.peer_id, e.addrs));
+                    let peer_symmetric = e.meta.nat_type == "symmetric";
+                    tokio::spawn(punch_inbound_once(
+                        server,
+                        e.peer_id,
+                        e.addrs,
+                        peer_symmetric,
+                    ));
                 }
                 handled.retain(|_, (_, t)| t.elapsed() < std::time::Duration::from_secs(300));
             }
@@ -1120,6 +1126,7 @@ async fn punch_inbound_once(
     server: ServerPtr,
     peer_id: String,
     addrs: Vec<crate::hbbs_http::punch_exchange::PunchAddr>,
+    peer_symmetric: bool,
 ) {
     // 预算从函数入口算：下面的 STUN 探测（ensure_punch_mapped）可能花几秒，
     // 也要计入，否则打洞窗口比预期短、或整体耗时超出预算。
@@ -1129,42 +1136,8 @@ async fn punch_inbound_once(
 
     // 按对端建议优先级排序，并过滤不可用地址
     let peer_addrs = crate::hbbs_http::punch_exchange::sort_addrs(addrs);
-    let mut targets: Vec<std::net::SocketAddr> = Vec::new();
-    // 对端公网 IPv6（取第一个可用）：走 v6 直连快速通道。
-    // 不能混进 v4 目标列表——共享 v4 socket 无法 send_to v6 目标，
-    // 混进来只会白占轮转槽位（每个 5s），压低 v4 成功率。
-    let mut peer_v6: Option<std::net::SocketAddr> = None;
-    for a in &peer_addrs {
-        if !a.is_udp() {
-            continue;
-        }
-        let Ok(sa) = a.addr.parse::<std::net::SocketAddr>() else {
-            continue;
-        };
-        if crate::common::is_unusable_punch_addr(&sa) {
-            continue;
-        }
-        if sa.is_ipv6() {
-            if peer_v6.is_none() {
-                peer_v6 = Some(sa);
-            }
-            continue;
-        }
-        if !targets.contains(&sa) {
-            targets.push(sa);
-        }
-        // 对端（疑似）对称 NAT：用 delta 预测其映射邻居端口
-        if a.delta != 0 {
-            let p = sa.port() as i32 + a.delta;
-            if (1..=65535).contains(&p) {
-                let mut t = sa;
-                t.set_port(p as u16);
-                if !targets.contains(&t) {
-                    targets.push(t);
-                }
-            }
-        }
-    }
+    // 控制器与主机端共用同一套目标规划（UDP 过滤、delta 预测、对称窗口、v6 提取）。
+    let (targets, peer_v6) = crate::common::plan_punch_targets(&peer_addrs, peer_symmetric);
     if targets.is_empty() && peer_v6.is_none() {
         return;
     }
@@ -1287,7 +1260,7 @@ async fn punch_inbound_once(
             if sock.send_to(&[], target).await.is_err() {
                 break;
             }
-            let remain_ms = total_deadline
+            let remain_ms = target_deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis() as u64;
             let round_ms = crate::common::PUNCH_ROUND_MS.min(remain_ms.max(500));
