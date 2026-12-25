@@ -248,6 +248,7 @@ class DesktopTab extends StatefulWidget {
   final Future<bool> Function()? onWindowCloseButton;
   final TabBuilder? tabBuilder;
   final LabelGetter? labelGetter;
+  final bool buildAllPages;
   final double? maxLabelWidth;
   final Color? selectedTabBackgroundColor;
   final Color? unSelectedTabBackgroundColor;
@@ -273,6 +274,7 @@ class DesktopTab extends StatefulWidget {
     this.onWindowCloseButton,
     this.tabBuilder,
     this.labelGetter,
+    this.buildAllPages = false,
     this.maxLabelWidth,
     this.selectedTabBackgroundColor,
     this.unSelectedTabBackgroundColor,
@@ -544,6 +546,18 @@ class _DesktopTabState extends State<DesktopTab>
 
   List<Widget> _tabWidgets = [];
   Widget _buildPageView() {
+    if (widget.buildAllPages) {
+      return Obx(() {
+        final tabs = state.value.tabs;
+        if (tabs.isEmpty) {
+          return const SizedBox.shrink();
+        }
+        return IndexedStack(
+          index: state.value.selected,
+          children: tabs.map((tab) => tab.page).toList(),
+        );
+      });
+    }
     final child = Container(
         child: Obx(() => PageView(
             controller: state.value.pageController,

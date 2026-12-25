@@ -353,6 +353,33 @@ class RustDeskMultiWindowManager {
     );
   }
 
+  Future<void> newPortForwards(List<Map<String, dynamic>> sessions) async {
+    if (sessions.isEmpty) {
+      return;
+    }
+    final first = sessions.first;
+    final params = <String, dynamic>{
+      "type": WindowType.PortForward.index,
+      "id": first['id'],
+      "password": first['password'],
+      "forceRelay": first['forceRelay'] ?? false,
+      "isRDP": false,
+      "isSharedPassword": first['isSharedPassword'] ?? false,
+      "peers": sessions,
+    };
+    if (first['connToken'] != null) {
+      params['connToken'] = first['connToken'];
+    }
+    final msg = jsonEncode(params);
+    if (_portForwardWindows.isEmpty) {
+      await newSessionWindow(WindowType.PortForward, first['id'] as String, msg,
+          _portForwardWindows, false);
+    } else {
+      await call(WindowType.PortForward, kWindowEventNewPortForward,
+          jsonEncode({'peers': sessions}));
+    }
+  }
+
   Future<MultiWindowCallResult> newTerminal(
     String remoteId, {
     String? password,

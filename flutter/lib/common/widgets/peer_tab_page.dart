@@ -2,6 +2,7 @@ import 'dart:ui' as ui;
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/address_book.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/my_group.dart';
@@ -368,6 +369,7 @@ class _PeerTabPageState extends State<PeerTabPage>
               addSelectionToFav(),
               addSelectionToAb(),
               editSelectionTags(),
+              bulkTcpTunneling(),
             ],
           ),
         ),
@@ -496,6 +498,155 @@ class _PeerTabPageState extends State<PeerTabPage>
               child: Icon(Icons.tag))
           .marginOnly(left: !(isDesktop || isWebDesktop) ? 11 : 6),
     );
+  }
+
+  Widget bulkTcpTunneling() {
+    if (!isDesktop) return const Offstage();
+    final model = Provider.of<PeerTabModel>(context);
+    return _hoverAction(
+      context: context,
+      toolTip: '批量 TCP 隧道',
+      onTap: () async {
+        final usablePeers = <Peer>[];
+        final seenIds = <String>{};
+        for (final peer in model.selectedPeers) {
+          if (peer.platform == kPeerPlatformAndroid) continue;
+          if (seenIds.add(peer.id)) usablePeers.add(peer);
+        }
+        if (usablePeers.isEmpty) {
+          showToast('所选设备不支持 TCP 隧道');
+          return;
+        }
+        if (!await ensureSubscriptionValid(context)) return;
+        if (!mounted) return;
+        final tabIndex = model.currentTab;
+        if (tabIndex < 0 || tabIndex >= PeerTabIndex.values.length) return;
+        _showBulkTcpTunnelDialog(
+          usablePeers,
+          model.selectedPeers.length - usablePeers.length,
+          PeerTabIndex.values[tabIndex],
+          model,
+        );
+      },
+      child: const Icon(Icons.swap_horiz),
+    ).marginOnly(left: !(isDesktop || isWebDesktop) ? 11 : 6);
+  }
+
+  void _showBulkTcpTunnelDialog(
+      List<Peer> peers, int skipped, PeerTabIndex tab, PeerTabModel model) {
+    final hostController = TextEditingController(text: 'localhost');
+    final remotePortController = TextEditingController();
+    final localPortController = TextEditingController(text: '20000');
+    final portInputFormatters = <TextInputFormatter>[
+      FilteringTextInputFormatter.digitsOnly,
+      LengthLimitingTextInputFormatter(5),
+    ];
+    String error = '';
+    var submitting = false;
+    gFFI.dialogManager.show((setState, close, context) {
+      void submit() async {
+        if (submitting) return;
+        final remotePort = int.tryParse(remotePortController.text.trim());
+        final startLocalPort = int.tryParse(localPortController.text.trim());
+        final remoteHost = hostController.text.trim().isEmpty
+            ? 'localhost'
+            : hostController.text.trim();
+        if (remotePort == null || remotePort < 1 || remotePort > 65535) {
+          setState(() {
+            error = '请输入 1-65535 的远端端口';
+          });
+          return;
+        }
+        if (startLocalPort == null ||
+            startLocalPort < 1 ||
+            startLocalPort > 65535) {
+          setState(() {
+            error = '请输入 1-65535 的本地起始端口';
+          });
+          return;
+        }
+        submitting = true;
+        close();
+        final err = await openBatchTcpTunnels(
+          tab,
+          peers,
+          remoteHost,
+          remotePort,
+          startLocalPort,
+        );
+        if (err != null) {
+          showToast(err);
+          return;
+        }
+        model.setMultiSelectionMode(false);
+        showToast('已开启 ${peers.length} 条 TCP 隧道');
+      }
+
+      return CustomAlertDialog(
+        title: const Text('批量 TCP 隧道'),
+        content: SizedBox(
+          width: 400,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('为选中的 ${peers.length} 台设备开启 TCP 隧道'),
+              if (skipped > 0)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    '已跳过 $skipped 台 Android 或重复设备',
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: hostController,
+                decoration: const InputDecoration(
+                  labelText: '远端主机',
+                  hintText: 'localhost',
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: remotePortController,
+                keyboardType: TextInputType.number,
+                inputFormatters: portInputFormatters,
+                decoration: const InputDecoration(
+                  labelText: '远端端口（所有设备相同）',
+                  hintText: '例 3389',
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: localPortController,
+                keyboardType: TextInputType.number,
+                inputFormatters: portInputFormatters,
+                decoration: const InputDecoration(
+                  labelText: '本地起始端口',
+                  hintText: '例 20000',
+                  helperText: '按设备依次递增，自动错开本地端口',
+                ),
+              ),
+              if (error.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    error,
+                    style: const TextStyle(color: Colors.red),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          dialogButton('Cancel', onPressed: close, isOutline: true),
+          dialogButton('OK', onPressed: submit),
+        ],
+        onSubmit: submit,
+        onCancel: close,
+      );
+    });
   }
 
   Widget selectionCount(int count) {

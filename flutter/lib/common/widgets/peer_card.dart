@@ -15,6 +15,7 @@ import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/wall_store.dart';
+import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
@@ -1638,6 +1639,110 @@ Future<bool> checkSubscriptionExpired(BuildContext context) async {
   } catch (_) {
     // 网络异常/超时：放行
     return false;
+  }
+}
+
+/// 检查订阅，过期时弹出续费提示。返回 false 表示应中止操作。
+Future<bool> ensureSubscriptionValid(BuildContext context) async {
+  final expired = await checkSubscriptionExpired(context);
+  if (expired) {
+    _showRenewDialog(context);
+    return false;
+  }
+  return true;
+}
+
+/// 批量开启 TCP 隧道：每台设备使用相同远端目标，本地端口自动递增去重。
+/// 返回 null 表示成功，否则返回可展示给用户的错误信息。
+Future<String?> openBatchTcpTunnels(
+  PeerTabIndex tab,
+  List<Peer> peers,
+  String remoteHost,
+  int remotePort,
+  int startLocalPort,
+) async {
+  if (peers.isEmpty) return '未选择设备';
+  final host = remoteHost.trim().isEmpty ? 'localhost' : remoteHost.trim();
+  try {
+    final occupiedPorts = <int>{};
+    for (final peer in peers) {
+      try {
+        final config = jsonDecode(bind.mainGetPeerSync(id: peer.id));
+        if (config is Map) {
+          final infos = config['port_forwards'];
+          if (infos is List) {
+            for (final item in infos) {
+              if (item is List && item.isNotEmpty && item[0] is num) {
+                occupiedPorts.add((item[0] as num).toInt());
+              }
+            }
+          }
+        }
+      } catch (e) {
+        debugPrint('read port forwards for ${peer.id} failed: $e');
+      }
+    }
+
+    var nextLocalPort = startLocalPort;
+    final sessions = <Map<String, dynamic>>[];
+    for (final peer in peers) {
+      while (occupiedPorts.contains(nextLocalPort)) {
+        nextLocalPort++;
+      }
+      if (nextLocalPort < 1 || nextLocalPort > 65535) {
+        return '本地端口不足，请提高起始端口或减少设备数量';
+      }
+      final localPort = nextLocalPort++;
+      occupiedPorts.add(localPort);
+
+      var password = '';
+      bool isSharedPassword = false;
+      if (tab == PeerTabIndex.ab) {
+        if (peer.alias.isNotEmpty &&
+            (await bind.mainGetPeerOption(id: peer.id, key: "alias"))
+                .isEmpty) {
+          await bind.mainSetPeerAlias(id: peer.id, alias: peer.alias);
+        }
+        if (!gFFI.abModel.current.isPersonal()) {
+          if (peer.password.isNotEmpty) {
+            password = peer.password;
+            isSharedPassword = true;
+          }
+          if (password.isEmpty) {
+            final abPassword = gFFI.abModel.getdefaultSharedPassword();
+            if (abPassword != null) {
+              password = abPassword;
+              isSharedPassword = true;
+            }
+          }
+        }
+      }
+
+      var id = peer.id.replaceAll(' ', '');
+      final oldId = id;
+      id = await bind.mainHandleRelayId(id: id);
+      final forceRelay = id != oldId;
+      sessions.add({
+        'id': id,
+        'password': password,
+        'isSharedPassword': isSharedPassword,
+        'isRDP': false,
+        'forceRelay': forceRelay,
+        'connToken': null,
+        'initialPortForwards': [
+          {
+            'localPort': localPort,
+            'remoteHost': host,
+            'remotePort': remotePort,
+          },
+        ],
+      });
+    }
+    await rustDeskWinManager.newPortForwards(sessions);
+    return null;
+  } catch (e) {
+    debugPrint('open batch tcp tunnels failed: $e');
+    return '开启批量 TCP 隧道失败：$e';
   }
 }
 

@@ -35,6 +35,7 @@ class PortForwardPage extends StatefulWidget {
     required this.isSharedPassword,
     this.forceRelay,
     this.connToken,
+    this.initialPortForwards = const [],
   }) : super(key: key);
   final String id;
   final String? password;
@@ -43,9 +44,21 @@ class PortForwardPage extends StatefulWidget {
   final bool? forceRelay;
   final bool? isSharedPassword;
   final String? connToken;
+  final List<Map<String, dynamic>> initialPortForwards;
+  final List<Map<String, dynamic>> _pendingInitialPortForwards = [];
   final SimpleWrapper<State<PortForwardPage>?> _lastState = SimpleWrapper(null);
 
   FFI get ffi => (_lastState.value! as _PortForwardPageState)._ffi;
+
+  void addInitialPortForwards(List<Map<String, dynamic>> rules) {
+    if (rules.isEmpty || isRDP) return;
+    final state = _lastState.value;
+    if (state is _PortForwardPageState && state._stateReady) {
+      state.addInitialPortForwards(rules);
+    } else {
+      _pendingInitialPortForwards.addAll(rules);
+    }
+  }
 
   @override
   State<PortForwardPage> createState() {
@@ -69,6 +82,7 @@ class _PortForwardPageState extends State<PortForwardPage>
   /// 连接就绪监听：登录成功后收起「等待对方接受 / Logging in…」等提示窗口。
   Worker? _connReadyWorker;
   late FFI _ffi;
+  bool _stateReady = false;
 
   @override
   void initState() {
@@ -101,6 +115,61 @@ class _PortForwardPageState extends State<PortForwardPage>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.tabController.onSelected?.call(widget.id);
     });
+    _stateReady = true;
+    final initialRules = <Map<String, dynamic>>[
+      ...widget.initialPortForwards,
+      ...widget._pendingInitialPortForwards,
+    ];
+    widget._pendingInitialPortForwards.clear();
+    if (initialRules.isNotEmpty) {
+      addInitialPortForwards(initialRules);
+    }
+  }
+
+  Future<void> addInitialPortForwards(List<Map<String, dynamic>> rules) async {
+    if (widget.isRDP || rules.isEmpty) return;
+    if (_ffi.id != widget.id) {
+      debugPrint(
+          "skip initial port forwards for ${widget.id}: session not started");
+      return;
+    }
+    var changed = false;
+    for (final rule in rules) {
+      final localPort = _parsePort(rule['localPort']);
+      final remotePort = _parsePort(rule['remotePort']);
+      final hostValue = rule['remoteHost'];
+      final remoteHost = hostValue is String && hostValue.trim().isNotEmpty
+          ? hostValue.trim()
+          : 'localhost';
+      if (localPort == null || remotePort == null) continue;
+      try {
+        await bind.sessionAddPortForward(
+          sessionId: _ffi.sessionId,
+          localPort: localPort,
+          remoteHost: remoteHost,
+          remotePort: remotePort,
+        );
+        changed = true;
+      } catch (e) {
+        debugPrint('add initial port forward failed: $e');
+      }
+    }
+    if (changed && mounted) {
+      refreshTunnelConfig();
+    }
+  }
+
+  int? _parsePort(dynamic value) {
+    int? port;
+    if (value is num) {
+      port = value.toInt();
+    } else if (value is String) {
+      port = int.tryParse(value.trim());
+    }
+    if (port == null || port < 1 || port > 65535) {
+      return null;
+    }
+    return port;
   }
 
   @override
