@@ -15,6 +15,9 @@ import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/wall_store.dart';
+import 'package:flutter_hbb/utils/local_port_probe_io.dart'
+    if (dart.library.html) 'package:flutter_hbb/utils/local_port_probe_stub.dart'
+    as local_port_probe;
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
@@ -1686,7 +1689,11 @@ Future<String?> openBatchTcpTunnels(
     var nextLocalPort = startLocalPort;
     final sessions = <Map<String, dynamic>>[];
     for (final peer in peers) {
-      while (occupiedPorts.contains(nextLocalPort)) {
+      while (nextLocalPort <= 65535) {
+        if (!occupiedPorts.contains(nextLocalPort) &&
+            await local_port_probe.isLocalTcpPortFree(nextLocalPort)) {
+          break;
+        }
         nextLocalPort++;
       }
       if (nextLocalPort < 1 || nextLocalPort > 65535) {

@@ -511,7 +511,7 @@ class _PeerTabPageState extends State<PeerTabPage>
         final seenIds = <String>{};
         for (final peer in model.selectedPeers) {
           if (peer.platform == kPeerPlatformAndroid) continue;
-          if (seenIds.add(peer.id)) usablePeers.add(peer);
+          if (seenIds.add(peer.id.replaceAll(' ', ''))) usablePeers.add(peer);
         }
         if (usablePeers.isEmpty) {
           showToast('所选设备不支持 TCP 隧道');
@@ -579,7 +579,7 @@ class _PeerTabPageState extends State<PeerTabPage>
           return;
         }
         model.setMultiSelectionMode(false);
-        showToast('已开启 ${peers.length} 条 TCP 隧道');
+        showToast('已为 ${peers.length} 台设备发起 TCP 隧道');
       }
 
       return CustomAlertDialog(
