@@ -2136,6 +2136,27 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                         if port <= 0 || remote_port <= 0 {
                             continue;
                         }
+                        if queues.contains_key(&port) {
+                            log::warn!(
+                                "port forward {} already exists, ignore duplicate event",
+                                port
+                            );
+                            continue;
+                        }
+                        let configured = handler
+                            .lc
+                            .read()
+                            .unwrap()
+                            .port_forwards
+                            .iter()
+                            .any(|x| x.0 == port && x.1 == remote_host && x.2 == remote_port);
+                        if !configured {
+                            log::warn!(
+                                "port forward {} is no longer configured, ignore stale event",
+                                port
+                            );
+                            continue;
+                        }
                         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
                         queues.insert(port, sender);
                         let handler = handler.clone();
