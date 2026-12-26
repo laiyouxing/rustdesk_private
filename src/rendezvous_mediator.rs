@@ -1444,47 +1444,52 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
         return (Vec::new(), Vec::new());
     }
 
-    let mut futs = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for rs in relay_servers.iter() {
-        let trimmed = rs.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let host_key = crate::check_port(trimmed, RELAY_PORT).to_lowercase();
-        if !seen.insert(host_key) {
-            continue;
-        }
-        let raw = trimmed.to_owned();
-        futs.push(tokio::spawn(async move {
-            // 无端口中继先试 3 系端口，不通再回退 2 系端口。
-            let host = hbb_common::socket_client::resolve_port_family(&raw, RELAY_PORT).await;
-            let begin = Instant::now();
-            match hbb_common::socket_client::connect_tcp(&*host, 2000).await {
-                Ok(_) => {
-                    let rtt_ms = begin.elapsed().as_millis() as i32;
-                    log::debug!("Relay {} latency: {}ms", host, rtt_ms);
-                    Some((host, rtt_ms))
-                }
-                Err(e) => {
-                    // 不可达项**丢弃**：A 选中的地址会被原样通告给 B，B 连不上会直接
-                    // 导致会话建不起来；内网场景由 relay-lan-map（本机改连、通告公网）覆盖。
-                    log::debug!("Relay {} unreachable from B: {}, dropped", host, e);
-                    None
-                }
-            }
-        }));
-    }
-    if futs.is_empty() {
+    // 全局按端口阶段探测：先把所有候选的 3 系端口（31117）都测完，
+    // 全不可达时再统一回退到 2 系端口（21117），避免同一轮候选里出现
+    // 一部分走 31117、另一部分走 21117 的交叉结果。
+    let (phase0, phase1) = crate::common::relay_port_phases(relay_servers);
+    if phase0.is_empty() && phase1.is_empty() {
         return (Vec::new(), Vec::new());
     }
 
-    let results = join_all(futs).await;
-    let mut sorted: Vec<_> = results
-        .into_iter()
-        .filter_map(|r| r.ok().flatten())
-        .collect();
-    sorted.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut sorted: Vec<(String, i32)> = Vec::new();
+    let mut probed_phase0 = false;
+    if !phase0.is_empty() {
+        probed_phase0 = true;
+        for (host, reachable, rtt_ms) in
+            crate::common::probe_relay_addrs(&phase0, 2000).await
+        {
+            if reachable {
+                let rtt_ms = rtt_ms as i32;
+                log::debug!("Relay {} latency: {}ms", host, rtt_ms);
+                sorted.push((host, rtt_ms));
+            } else {
+                // 不可达项**丢弃**：A 选中的地址会被原样通告给 B，B 连不上会直接
+                // 导致会话建不起来；内网场景由 relay-lan-map（本机改连、通告公网）覆盖。
+                log::debug!("Relay {} unreachable from B, dropped", host);
+            }
+        }
+    }
+    if sorted.is_empty() && !phase1.is_empty() {
+        if probed_phase0 {
+            log::info!(
+                "B: no relay reachable on default port phase ({} candidate address(es)), probing legacy port phase ({} candidate address(es))",
+                phase0.len(),
+                phase1.len()
+            );
+        }
+        for (host, reachable, rtt_ms) in
+            crate::common::probe_relay_addrs(&phase1, 2000).await
+        {
+            if reachable {
+                let rtt_ms = rtt_ms as i32;
+                log::debug!("Relay {} latency: {}ms", host, rtt_ms);
+                sorted.push((host, rtt_ms));
+            } else {
+                log::debug!("Relay {} unreachable from B (legacy port)", host);
+            }
+        }
+    }
 
     if sorted.is_empty() {
         log::warn!(
@@ -1493,6 +1498,7 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
         );
         (Vec::new(), Vec::new())
     } else {
+        sorted.sort_by(|a, b| a.1.cmp(&b.1));
         let (hosts, rtts): (Vec<_>, Vec<_>) = sorted.into_iter().unzip();
         log::info!("Relay latency order: {:?} rtts={:?}", hosts, rtts);
         (hosts, rtts)

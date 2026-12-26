@@ -814,11 +814,52 @@ impl Client {
                 ordered_relays.push(candidate.to_owned());
             }
         }
-        let max_attempts = std::cmp::min(ordered_relays.len(), RELAY_MAX_ATTEMPTS);
-        if ordered_relays.len() > max_attempts {
+        // 中继端口族全局分阶段：先并发探测所有候选的默认端口（3 系 31117，
+        // 以及显式自定义端口），全部不可达时再统一探测旧 2 系端口（21117），
+        // 避免在候选之间交叉尝试不同端口。
+        let (phase0, phase1) = crate::common::relay_port_phases(&ordered_relays);
+        let attempt_relays: Vec<String> = if phase0.is_empty() || phase1.is_empty() {
+            // 没有端口族回退空间时保持原行为：直接尝试现有地址。
+            if phase0.is_empty() {
+                phase1
+            } else {
+                phase0
+            }
+        } else {
+            let mut attempts: Vec<String> = Vec::new();
+            for (addr, reachable, _) in
+                crate::common::probe_relay_addrs(&phase0, 1500).await
+            {
+                if reachable {
+                    attempts.push(addr);
+                }
+            }
+            if attempts.is_empty() {
+                log::info!(
+                    "relay fallback: no relay reachable on default port phase ({} candidate address(es)), probing legacy port phase ({} candidate address(es))",
+                    phase0.len(),
+                    phase1.len()
+                );
+                for (addr, reachable, _) in
+                    crate::common::probe_relay_addrs(&phase1, 1500).await
+                {
+                    if reachable {
+                        attempts.push(addr);
+                    }
+                }
+                if attempts.is_empty() {
+                    // 两个阶段都没有可达探针结果时保留旧行为：按顺序尝试阶段 0
+                    // 地址，由 request_relay/secure_connection 给出真实失败原因。
+                    attempts = phase0;
+                }
+            }
+            attempts
+        };
+        let max_attempts = std::cmp::min(attempt_relays.len(), RELAY_MAX_ATTEMPTS);
+        if attempt_relays.len() > max_attempts {
             log::info!(
-                "relay fallback: {} reachable candidate(s), trying first {}",
-                ordered_relays.len(),
+                "relay fallback: {} reachable relay address(es), trying first {}",
+                attempt_relays.len(),
                 max_attempts
             );
         }
@@ -826,14 +867,10 @@ impl Client {
         let mut established: Option<(Stream, Option<Vec<u8>>)> = None;
         let mut last_err: Option<String> = None;
         let mut tried = 0usize;
-        for (idx, advertise_relay) in ordered_relays.iter().take(max_attempts).enumerate() {
+        for (idx, advertise_relay) in
+            attempt_relays.iter().take(max_attempts).cloned().enumerate()
+        {
             tried += 1;
-            // 无端口中继先试 3 系端口，不通再回退 2 系端口；显式端口原样保留。
-            let advertise_relay = hbb_common::socket_client::resolve_port_family(
-                advertise_relay,
-                RELAY_PORT,
-            )
-            .await;
             // 单条候选：本机若能走内网连同一台 hbbr，则**本机**改连内网地址，
             // 但通告给对端 B 的仍是公网地址（hbbr 按 uuid 配对）。
             let mut local_relay = advertise_relay.clone();
@@ -5026,23 +5063,67 @@ async fn select_best_relay(
         return vec![norm_relay_addr(primary)];
     }
     if hosts.len() == 1 {
+        // 单候选不在这里预探测；后续 relay fallback 会按全局端口阶段探测
+        // （先 31117/显式端口，全部不可达再统一回退 21117）。
         return vec![hosts[0].0.clone()];
     }
+    // 中继端口族全局分阶段：所有候选先测默认端口（3 系 31117 或其他显式端口），
+    // 全部不可达再统一测旧端口（21117），不在候选之间交叉尝试不同端口。
+    let mut phase0_targets: Vec<(String, String, i32)> = Vec::new();
+    let mut phase1_targets: Vec<(String, String, i32)> = Vec::new();
+    let mut phase1_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (host, b_rtt) in hosts {
+        let (p0, p1) = crate::common::relay_port_phases_for_host(&host);
+        for addr in p0 {
+            phase0_targets.push((addr, host.clone(), b_rtt));
+        }
+        for addr in p1 {
+            if let Some(&idx) = phase1_index.get(&addr) {
+                // 若显式 21117 候选与无端口候选的旧端口回退落到同一地址，
+                // 优先保留显式候选的 B 侧 RTT/地域归属。
+                if phase1_targets[idx].1 != addr && host == addr {
+                    phase1_targets[idx] = (addr, host.clone(), b_rtt);
+                }
+            } else {
+                phase1_index.insert(addr.clone(), phase1_targets.len());
+                phase1_targets.push((addr, host.clone(), b_rtt));
+            }
+        }
+    }
+
+    async fn probe_targets(
+        targets: Vec<(String, String, i32)>,
+    ) -> Vec<(String, String, i32, bool, i64)> {
+        let addrs: Vec<String> = targets.iter().map(|(addr, _, _)| addr.clone()).collect();
+        let probe = crate::common::probe_relay_addrs(&addrs, 1200).await;
+        probe
+            .into_iter()
+            .zip(targets.into_iter())
+            .map(|((addr, reachable, rtt_ms), (_, source, b_rtt))| {
+                (source, addr, b_rtt, reachable, rtt_ms)
+            })
+            .collect()
+    }
+
+    let phase0_len = phase0_targets.len();
+    let phase1_len = phase1_targets.len();
     log::info!(
-        "A probing {} relay candidate(s) for reachability + RTT",
-        hosts.len()
+        "A probing relay candidates: {} default-port phase address(es), {} legacy-port phase address(es)",
+        phase0_len,
+        phase1_len
     );
-    let probes = hosts.into_iter().map(|(host, b_rtt)| async move {
-        // 无端口候选中继先探测 3 系端口，不通再回退 2 系端口。
-        let resolved =
-            hbb_common::socket_client::resolve_port_family(&host, RELAY_PORT).await;
-        let begin = std::time::Instant::now();
-        let ok = hbb_common::socket_client::connect_tcp(resolved.as_str(), 1200)
-            .await
-            .is_ok();
-        (host, resolved, b_rtt, ok, begin.elapsed().as_millis() as i64)
-    });
-    let results = hbb_common::futures::future::join_all(probes).await;
+    let mut results = probe_targets(phase0_targets).await;
+    if !results.iter().any(|(_, _, _, ok, _)| *ok) && !phase1_targets.is_empty() {
+        if phase0_len > 0 {
+            log::info!(
+                "A: no relay reachable on default port phase ({} candidate address(es)), probing legacy port phase ({} candidate address(es))",
+                phase0_len,
+                phase1_len
+            );
+        }
+        results = probe_targets(phase1_targets).await;
+    }
     // B 侧只上报"候选列表"里各中继的 RTT，**不含主中继**（hbbs 把主中继单独放在
     // relay_server 字段）。若对主中继按 B=0 计，会让它凭空占优、把真正更近的
     // 候选挤掉。这里用已知 B 侧 RTT 的均值作为未知项的估计值，避免系统性偏差。
