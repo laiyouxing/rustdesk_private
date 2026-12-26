@@ -589,6 +589,13 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::Message(msg));
     }
 
+    pub fn shutdown_remote_device(&self) {
+        let mut lc = self.lc.write().unwrap();
+        lc.shutting_down_remote_device = true;
+        let msg = lc.shutdown_remote_device();
+        self.send(Data::Message(msg));
+    }
+
     #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn send_plugin_request(&self, request: PluginRequest) {
@@ -691,6 +698,10 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn is_restarting_remote_device(&self) -> bool {
         self.lc.read().unwrap().restarting_remote_device
+    }
+
+    pub fn is_shutting_down_remote_device(&self) -> bool {
+        self.lc.read().unwrap().shutting_down_remote_device
     }
 
     #[inline]

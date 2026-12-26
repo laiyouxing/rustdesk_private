@@ -1321,18 +1321,22 @@ void showWaitAcceptDialog(SessionID sessionId, String type, String title,
   });
 }
 
-void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
-    OverlayDialogManager dialogManager) async {
+Future<bool> _showRemoteDeviceConfirmDialog(
+    PeerInfo pi,
+    String id,
+    OverlayDialogManager dialogManager,
+    String title,
+    String confirmText) async {
   final res = await dialogManager
       .show<bool>((setState, close, context) => CustomAlertDialog(
             title: Row(children: [
               Icon(Icons.warning_rounded, color: Colors.redAccent, size: 28),
               Flexible(
-                  child: Text(translate("Restart remote device"))
+                  child: Text(translate(title))
                       .paddingOnly(left: 10)),
             ]),
             content: Text(
-                "${translate('Are you sure you want to restart')} \n${pi.username}@${pi.hostname}($id) ?"),
+                "${translate(confirmText)} \n${pi.username}@${pi.hostname}($id) ?"),
             actions: [
               dialogButton(
                 "Cancel",
@@ -1349,7 +1353,25 @@ void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
             onCancel: close,
             onSubmit: () => close(true),
           ));
+  return res == true;
+}
+
+void showRestartRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
+    OverlayDialogManager dialogManager) async {
+  final res = await _showRemoteDeviceConfirmDialog(
+      pi,
+      id,
+      dialogManager,
+      "Restart remote device",
+      'Are you sure you want to restart');
   if (res == true) bind.sessionRestartRemoteDevice(sessionId: sessionId);
+}
+
+void showShutdownRemoteDevice(PeerInfo pi, String id, SessionID sessionId,
+    OverlayDialogManager dialogManager) async {
+  final res = await _showRemoteDeviceConfirmDialog(pi, id, dialogManager,
+      "Shutdown remote device", 'Are you sure you want to shut down');
+  if (res == true) bind.sessionShutdownRemoteDevice(sessionId: sessionId);
 }
 
 showSetOSPassword(

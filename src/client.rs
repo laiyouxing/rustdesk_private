@@ -2272,6 +2272,7 @@ pub struct LoginConfigHandler {
     pub op_id: u64,
     pub supported_encoding: SupportedEncoding,
     pub restarting_remote_device: bool,
+    pub shutting_down_remote_device: bool,
     pub force_relay: bool,
     pub direct: Option<bool>,
     /// 当前连接是否通过局域网直连（stream_type == "LAN"）。
@@ -2425,6 +2426,7 @@ impl LoginConfigHandler {
         }
         self.supported_encoding = Default::default();
         self.restarting_remote_device = false;
+        self.shutting_down_remote_device = false;
         // 是否强制走中继（不建立 P2P 直连）。
         //
         // 来源有两处，**必须都查**：
@@ -3393,6 +3395,14 @@ impl LoginConfigHandler {
     pub fn restart_remote_device(&self) -> Message {
         let mut misc = Misc::new();
         misc.set_restart_remote_device(true);
+        let mut msg_out = Message::new();
+        msg_out.set_misc(misc);
+        msg_out
+    }
+
+    pub fn shutdown_remote_device(&self) -> Message {
+        let mut misc = Misc::new();
+        misc.set_shutdown_remote_device(true);
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
         msg_out

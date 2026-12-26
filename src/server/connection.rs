@@ -247,6 +247,7 @@ pub struct Connection {
     audio: bool,
     file: bool,
     restart: bool,
+    shutdown: bool,
     recording: bool,
     block_input: bool,
     privacy_mode: bool,
@@ -485,6 +486,7 @@ impl Connection {
             // to-do: make sure is the option correct here
             file: Self::permission(keys::OPTION_ENABLE_FILE_TRANSFER, &control_permissions),
             restart: Self::permission(keys::OPTION_ENABLE_REMOTE_RESTART, &control_permissions),
+            shutdown: Self::permission(keys::OPTION_ENABLE_REMOTE_SHUTDOWN, &control_permissions),
             recording: Self::permission(keys::OPTION_ENABLE_RECORD_SESSION, &control_permissions),
             block_input: Self::permission(keys::OPTION_ENABLE_BLOCK_INPUT, &control_permissions),
             privacy_mode: Self::permission(keys::OPTION_ENABLE_PRIVACY_MODE, &control_permissions),
@@ -591,6 +593,7 @@ impl Connection {
         if !conn.restart {
             conn.send_permission(Permission::Restart, false).await;
         }
+        conn.send_permission(Permission::Shutdown, conn.shutdown).await;
         if !conn.recording {
             conn.send_permission(Permission::Recording, false).await;
         }
@@ -902,6 +905,9 @@ impl Connection {
                             } else if &name == "restart" {
                                 conn.restart = enabled;
                                 conn.send_permission(Permission::Restart, enabled).await;
+                            } else if &name == "shutdown" {
+                                conn.shutdown = enabled;
+                                conn.send_permission(Permission::Shutdown, enabled).await;
                             } else if &name == "recording" {
                                 conn.recording = enabled;
                                 conn.send_permission(Permission::Recording, enabled).await;
@@ -2287,6 +2293,7 @@ impl Connection {
             file: self.file,
             file_transfer_enabled: self.file,
             restart: self.restart,
+            shutdown: self.shutdown,
             recording: self.recording,
             block_input: self.block_input,
             privacy_mode: self.privacy_mode,
@@ -2565,6 +2572,7 @@ impl Connection {
                 keys::OPTION_ENABLE_TERMINAL => Some(Permission::terminal),
                 keys::OPTION_ENABLE_TUNNEL => Some(Permission::tunnel),
                 keys::OPTION_ENABLE_REMOTE_RESTART => Some(Permission::restart),
+                keys::OPTION_ENABLE_REMOTE_SHUTDOWN => Some(Permission::shutdown),
                 keys::OPTION_ENABLE_RECORD_SESSION => Some(Permission::recording),
                 keys::OPTION_ENABLE_BLOCK_INPUT => Some(Permission::block_input),
                 keys::OPTION_ENABLE_PRIVACY_MODE => Some(Permission::privacy_mode),
@@ -3725,6 +3733,15 @@ impl Connection {
                             match system_shutdown::reboot() {
                                 Ok(_) => log::info!("Restart by the peer"),
                                 Err(e) => log::error!("Failed to restart: {}", e),
+                            }
+                        }
+                    }
+                    Some(misc::Union::ShutdownRemoteDevice(_)) => {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if self.shutdown {
+                            match system_shutdown::shutdown() {
+                                Ok(_) => log::info!("Shutdown by the peer"),
+                                Err(e) => log::error!("Failed to shutdown: {}", e),
                             }
                         }
                     }

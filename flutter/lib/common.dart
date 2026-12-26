@@ -1228,7 +1228,8 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   }
   hasCancel ??= !type.contains("error") &&
       !type.contains("nocancel") &&
-      type != "restarting";
+      type != "restarting" &&
+      type != "shutting_down";
   if (hasCancel) {
     buttons.insert(
         0, dialogButton('Cancel', onPressed: cancel, isOutline: true));

@@ -932,6 +932,7 @@ class FfiModel with ChangeNotifier {
       final rawText = evt['text'];
       final isError = type == 'error' ||
           type == 'restarting' ||
+          type == 'shutting_down' ||
           title == 'Connection Error' ||
           (type is String &&
               (type.contains('error') ||
@@ -959,6 +960,7 @@ class FfiModel with ChangeNotifier {
     if (title == 'Connection Error' ||
         type == 'error' ||
         type == 'restarting' ||
+        type == 'shutting_down' ||
         (type is String && type.contains('error'))) {
       parent.target?.inputModel.setRelativeMouseMode(false);
     }
@@ -981,6 +983,9 @@ class FfiModel with ChangeNotifier {
       enterUserLoginAndPasswordDialog(
           sessionId, dialogManager, 'terminal-admin-login-tip', false);
     } else if (type == 'restarting') {
+      showMsgBox(sessionId, type, title, text, link, false, dialogManager,
+          hasCancel: false);
+    } else if (type == 'shutting_down') {
       showMsgBox(sessionId, type, title, text, link, false, dialogManager,
           hasCancel: false);
     } else if (type == 'wait-remote-accept-nook') {
@@ -1077,7 +1082,9 @@ class FfiModel with ChangeNotifier {
       {bool? hasCancel}) async {
     final noteAllowed = parent.target != null &&
         allowAskForNoteAtEndOfConnection(parent.target, false) &&
-        (title == "Connection Error" || type == "restarting");
+        (title == "Connection Error" ||
+            type == "restarting" ||
+            type == "shutting_down");
     final showNoteEdit = noteAllowed && !hasRetry;
     if (showNoteEdit) {
       await showConnEndAuditDialogCloseCanceled(

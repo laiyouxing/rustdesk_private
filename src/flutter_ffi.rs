@@ -2047,6 +2047,12 @@ pub fn session_restart_remote_device(session_id: SessionID) {
     }
 }
 
+pub fn session_shutdown_remote_device(session_id: SessionID) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.shutdown_remote_device();
+    }
+}
+
 pub fn session_get_audit_server_sync(session_id: SessionID, typ: String) -> SyncReturn<String> {
     let res = if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.get_audit_server(typ)

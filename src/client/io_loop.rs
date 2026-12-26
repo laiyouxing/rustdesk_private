@@ -564,6 +564,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "remote_restarting_tip", "");
+                                } else if self.handler.is_shutting_down_remote_device() {
+                                    log::info!("Shutdown remote device");
+                                    self.handler.msgbox("shutting_down", "Shutting down remote device", "remote_shutting_down_tip", "");
                                 } else if received {
                                     log::info!("Reset by the peer, reconnecting...");
                                     self.handler.set_punch_status("reconnecting", "");
@@ -2390,6 +2393,9 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             Ok(Permission::Restart) => {
                                 self.handler.set_permission("restart", p.enabled);
+                            }
+                            Ok(Permission::Shutdown) => {
+                                self.handler.set_permission("shutdown", p.enabled);
                             }
                             Ok(Permission::Recording) => {
                                 self.handler.lc.write().unwrap().record_permission = p.enabled;
