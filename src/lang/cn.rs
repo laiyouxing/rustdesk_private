@@ -333,6 +333,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Are you sure you want to shut down", "确定要关机"),
         ("Shutting down remote device", "正在关闭远程设备"),
         ("remote_shutting_down_tip", "远程设备正在关机，请关闭当前提示框，并在一段时间后使用永久密码重新连接"),
+        ("remote_restart_disabled_tip", "远程重启未启用，请先在远程设备的设置中启用远程重启。"),
+        ("remote_shutdown_disabled_tip", "远程关机未启用，请先在远程设备的设置中启用远程关机。"),
         ("Copied", "已复制"),
         ("Copy ID", "复制 ID"),
         ("Exit Fullscreen", "退出全屏"),

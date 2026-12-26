@@ -102,6 +102,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("android_open_battery_optimizations_tip", "If you want to disable this feature, please go to the next RustDesk application settings page, find and enter [Battery], Uncheck [Unrestricted]"),
         ("remote_restarting_tip", "Remote device is restarting, please close this message box and reconnect with permanent password after a while"),
         ("remote_shutting_down_tip", "Remote device is shutting down, please close this message box and reconnect with permanent password after a while"),
+        ("remote_restart_disabled_tip", "Remote restart is not enabled. Please enable it on the remote device first."),
+        ("remote_shutdown_disabled_tip", "Remote shutdown is not enabled. Please enable it on the remote device first."),
         ("Exit Fullscreen", "Exit fullscreen"),
         ("Mobile Actions", "Mobile actions"),
         ("Select Monitor", "Select monitor"),

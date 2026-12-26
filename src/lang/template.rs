@@ -337,6 +337,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Are you sure you want to shut down", ""),
         ("Shutting down remote device", ""),
         ("remote_shutting_down_tip", ""),
+        ("remote_restart_disabled_tip", ""),
+        ("remote_shutdown_disabled_tip", ""),
         ("Copied", ""),
         ("Copy ID", ""),
         ("Exit Fullscreen", ""),

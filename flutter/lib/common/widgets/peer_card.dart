@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/remote_power_action.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
     as mod_menu;
@@ -1189,6 +1190,14 @@ class AddressBookPeerCard extends BasePeerCard {
       menuItems.add(_terminalRunAsAdminAction(context));
     }
 
+    if (isDesktop &&
+        (peer.platform == kPeerPlatformWindows ||
+            peer.platform == kPeerPlatformLinux ||
+            peer.platform == kPeerPlatformMacOS)) {
+      menuItems.add(_remotePowerAction(context, RemotePowerAction.restart));
+      menuItems.add(_remotePowerAction(context, RemotePowerAction.shutdown));
+    }
+
     if (isDesktop && peer.platform != kPeerPlatformAndroid) {
       menuItems.add(_tcpTunnelingAction(context));
     }
@@ -1253,6 +1262,56 @@ class AddressBookPeerCard extends BasePeerCard {
       },
       padding: super.menuPadding,
       dismissOnClicked: true,
+    );
+  }
+
+  MenuEntryBase<String> _remotePowerAction(
+      BuildContext context, RemotePowerAction action) {
+    final label = action == RemotePowerAction.restart
+        ? translate('Restart remote device')
+        : translate('Shutdown remote device');
+    return MenuEntryButton<String>(
+      childBuilder: (TextStyle? style) => Text(label, style: style),
+      proc: () => _doRemotePowerAction(context, action),
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
+  Future<void> _doRemotePowerAction(
+      BuildContext context, RemotePowerAction action) async {
+    if (!isDesktop) return;
+    if (!await ensureSubscriptionValid(context)) return;
+    if (!context.mounted) return;
+    var password = '';
+    var isSharedPassword = false;
+    if (!gFFI.abModel.current.isPersonal()) {
+      if (peer.password.isNotEmpty) {
+        password = peer.password;
+        isSharedPassword = true;
+      }
+      if (password.isEmpty) {
+        final abPassword = gFFI.abModel.getdefaultSharedPassword();
+        if (abPassword != null) {
+          password = abPassword;
+          isSharedPassword = true;
+        }
+      }
+    }
+    var id = peer.id.replaceAll(' ', '');
+    final oldId = id;
+    id = await bind.mainHandleRelayId(id: id);
+    if (!context.mounted) return;
+    final displayName = (peer.username.isEmpty && peer.hostname.isEmpty)
+        ? (peer.alias.isNotEmpty ? peer.alias : peer.id)
+        : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}(${peer.id})';
+    await showRemotePowerActionDialog(
+      id: id,
+      displayName: displayName,
+      action: action,
+      password: password,
+      isSharedPassword: isSharedPassword,
+      forceRelay: id != oldId,
     );
   }
 
