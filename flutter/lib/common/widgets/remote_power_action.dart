@@ -100,6 +100,7 @@ class _RemotePowerFlow {
   StreamSubscription<EventToUI>? _subscription;
   Timer? _deadline;
   Timer? _permissionTimer;
+  Timer? _relayRetryTimer;
   bool _sessionAdded = false;
   bool _terminated = false;
   bool _uiClosed = false;
@@ -191,6 +192,8 @@ class _RemotePowerFlow {
   void _showPasswordDialog(String title, String text) {
     if (_passwordDialogOpen) return;
     _passwordDialogOpen = true;
+    _deadline?.cancel();
+    _deadline = null;
     final controller = TextEditingController();
     gFFI.dialogManager.show((setState, close, context) {
       var submitted = false;
@@ -245,6 +248,8 @@ class _RemotePowerFlow {
   void _show2FaDialog() {
     if (_twoFaDialogOpen) return;
     _twoFaDialogOpen = true;
+    _deadline?.cancel();
+    _deadline = null;
     final controller = TextEditingController();
     gFFI.dialogManager.show((setState, close, context) {
       var submitted = false;
@@ -448,16 +453,25 @@ class _RemotePowerFlow {
 
   void _onRelayHint(String title, String text) {
     if (_terminated || _powerSent) return;
+    if (_relayRetryTimer != null) return;
     if (_relayRetried) {
       _finishWithError(title.isEmpty ? 'Connection Error' : title, text);
       return;
     }
     _relayRetried = true;
     _armDeadline(const Duration(seconds: 120));
-    bind.sessionReconnect(sessionId: sessionId, forceRelay: true).catchError((e) {
-      if (!_terminated) {
-        _finishWithError('Connection Error', e.toString());
-      }
+    // The relay hint is emitted just before client io_loop calls
+    // set_disconnected; reconnect immediately may be ignored while the
+    // session is still in connecting state. Wait briefly before retrying.
+    _relayRetryTimer = Timer(const Duration(milliseconds: 120), () {
+      _relayRetryTimer = null;
+      if (_terminated || _powerSent) return;
+      bind.sessionReconnect(sessionId: sessionId, forceRelay: true)
+          .catchError((e) {
+        if (!_terminated) {
+          _finishWithError('Connection Error', e.toString());
+        }
+      });
     });
   }
 
@@ -535,6 +549,8 @@ class _RemotePowerFlow {
     _deadline = null;
     _permissionTimer?.cancel();
     _permissionTimer = null;
+    _relayRetryTimer?.cancel();
+    _relayRetryTimer = null;
     _subscription?.cancel();
     _subscription = null;
     if (_sessionAdded) {
