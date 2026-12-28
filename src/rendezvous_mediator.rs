@@ -1452,44 +1452,79 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
         return (Vec::new(), Vec::new());
     }
 
-    let mut sorted: Vec<(String, i32)> = Vec::new();
-    let mut probed_phase0 = false;
-    if !phase0.is_empty() {
-        probed_phase0 = true;
-        for (host, reachable, rtt_ms) in
-            crate::common::probe_relay_addrs(&phase0, 2000).await
-        {
-            if reachable {
-                let rtt_ms = rtt_ms as i32;
-                log::debug!("Relay {} latency: {}ms", host, rtt_ms);
-                sorted.push((host, rtt_ms));
-            } else {
-                // 不可达项**丢弃**：A 选中的地址会被原样通告给 B，B 连不上会直接
-                // 导致会话建不起来；内网场景由 relay-lan-map（本机改连、通告公网）覆盖。
-                log::debug!("Relay {} unreachable from B, dropped", host);
-            }
+    // 显式写成 21117 的候选是服务端明确下发的旧端口中继，不是本地端口族回退；
+    // 它们被排除在上面的全局阶段集合之外，必须单独探测并回传，否则 A 测完 31117
+    // 之后再回退 21117 时看不到这些节点，只能访问 21117 的对端便无法连上。
+    // 排序仍保证 31117 阶段优先，主中继不会因旧端口中继可达而改变。
+    let explicit_legacy = crate::common::relay_explicit_legacy_addrs(relay_servers);
+    let explicit_legacy_set: std::collections::HashSet<String> =
+        explicit_legacy.iter().cloned().collect();
+    let legacy_fallback: Vec<String> = phase1
+        .iter()
+        .filter(|addr| !explicit_legacy_set.contains(*addr))
+        .cloned()
+        .collect();
+    let (phase0_results, legacy_results) = tokio::join!(
+        crate::common::probe_relay_addrs(&phase0, 2000),
+        crate::common::probe_relay_addrs(&explicit_legacy, 2000),
+    );
+    let mut phase0_reachable: Vec<(String, i32)> = Vec::new();
+    for (host, reachable, rtt_ms) in phase0_results {
+        if reachable {
+            let rtt_ms = rtt_ms as i32;
+            log::debug!("Relay {} latency: {}ms", host, rtt_ms);
+            phase0_reachable.push((host, rtt_ms));
+        } else {
+            // 不可达项**丢弃**：A 选中的地址会被原样通告给 B，B 连不上会直接
+            // 导致会话建不起来；内网场景由 relay-lan-map（本机改连、通告公网）覆盖。
+            log::debug!("Relay {} unreachable from B, dropped", host);
         }
     }
-    if sorted.is_empty() && !phase1.is_empty() {
-        if probed_phase0 {
+    let mut legacy_reachable: Vec<(String, i32)> = Vec::new();
+    for (host, reachable, rtt_ms) in legacy_results {
+        if reachable {
+            let rtt_ms = rtt_ms as i32;
+            log::debug!("Relay {} latency: {}ms", host, rtt_ms);
+            legacy_reachable.push((host, rtt_ms));
+        } else {
+            log::debug!(
+                "Relay {} unreachable from B (explicit legacy port), dropped",
+                host
+            );
+        }
+    }
+    if phase0_reachable.is_empty() && !legacy_fallback.is_empty() {
+        if !phase0.is_empty() {
             log::info!(
-                "B: no relay reachable on default port phase ({} candidate address(es)), probing legacy port phase ({} candidate address(es))",
+                "B: no relay reachable on default port phase ({} candidate address(es)), probing legacy fallback phase ({} candidate address(es))",
                 phase0.len(),
-                phase1.len()
+                legacy_fallback.len()
             );
         }
         for (host, reachable, rtt_ms) in
-            crate::common::probe_relay_addrs(&phase1, 2000).await
+            crate::common::probe_relay_addrs(&legacy_fallback, 2000).await
         {
             if reachable {
                 let rtt_ms = rtt_ms as i32;
                 log::debug!("Relay {} latency: {}ms", host, rtt_ms);
-                sorted.push((host, rtt_ms));
+                legacy_reachable.push((host, rtt_ms));
             } else {
                 log::debug!("Relay {} unreachable from B (legacy port)", host);
             }
         }
     }
+
+    phase0_reachable.sort_by(|a, b| a.1.cmp(&b.1));
+    legacy_reachable.sort_by(|a, b| a.1.cmp(&b.1));
+    let sorted = if !phase0_reachable.is_empty() {
+        // 3 系阶段可达：3 系候选在前，显式旧端口中继附在后面，供 A 按自身阶段取用。
+        let mut all = phase0_reachable;
+        all.extend(legacy_reachable);
+        all
+    } else {
+        // 3 系全不可达：显式旧端口中继和同 host 的 21117 自动回退合并按 RTT 排序。
+        legacy_reachable
+    };
 
     if sorted.is_empty() {
         log::warn!(
@@ -1498,7 +1533,6 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
         );
         (Vec::new(), Vec::new())
     } else {
-        sorted.sort_by(|a, b| a.1.cmp(&b.1));
         let (hosts, rtts): (Vec<_>, Vec<_>) = sorted.into_iter().unzip();
         log::info!("Relay latency order: {:?} rtts={:?}", hosts, rtts);
         (hosts, rtts)

@@ -1321,6 +1321,34 @@ pub fn relay_port_phases(hosts: &[String]) -> (Vec<String>, Vec<String>) {
     (phase0, phase1)
 }
 
+/// 候选中显式写成旧中继端口（21117）的地址。
+/// 这些是服务端明确下发的旧端口中继，不是 31117 不可达时的自动端口族回退；
+/// 探测和上报时必须始终保留，否则 31117 阶段有结果时会被整体丢弃。
+pub fn relay_explicit_legacy_addrs(hosts: &[String]) -> Vec<String> {
+    use std::collections::HashSet;
+    let legacy_port = RELAY_PORT - 10000;
+    if legacy_port <= 0 {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in hosts {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((_, port)) = hbb_common::socket_client::split_host_port(trimmed) {
+            if port == legacy_port {
+                let addr = crate::check_port(trimmed, RELAY_PORT).to_lowercase();
+                if seen.insert(addr.clone()) {
+                    out.push(addr);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 并发探测一组中继地址的 TCP 可达性与 RTT。
 /// 返回顺序与入参一致；未指定顺序保证（由 join_all 保持）。
 pub async fn probe_relay_addrs(addrs: &[String], timeout_ms: u64) -> Vec<(String, bool, i64)> {
@@ -8317,6 +8345,26 @@ mod tests {
             relay_port_phases(&["relay.example.com:12345".to_string()]),
             (vec!["relay.example.com:12345".to_string()], Vec::new())
         );
+    }
+
+    #[test]
+    fn test_relay_explicit_legacy_addrs() {
+        let hosts = vec![
+            "relay-a.example.com".to_string(),
+            format!("relay-b.example.com:{RELAY_PORT}"),
+            format!("relay-c.example.com:{}", RELAY_PORT - 10000),
+            "Relay-C.Example.COM:21117".to_string(),
+            "relay-d.example.com:12345".to_string(),
+            "[2001:db8::1]:21117".to_string(),
+        ];
+        assert_eq!(
+            relay_explicit_legacy_addrs(&hosts),
+            vec![
+                "relay-c.example.com:21117".to_string(),
+                "[2001:db8::1]:21117".to_string()
+            ]
+        );
+        assert!(relay_explicit_legacy_addrs(&["relay-a.example.com".to_string()]).is_empty());
     }
 
     #[tokio::test]
