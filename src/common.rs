@@ -1259,44 +1259,52 @@ pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
 }
 
 /// 中继地址按全局端口族分阶段尝试：
-/// 阶段 0 为默认 3 系端口（31117）及显式自定义端口，
-/// 阶段 1 为旧 2 系端口（21117）。
-/// 显式写了非默认端口的地址只保留原端口，不做端口族回退。
-pub fn relay_port_phases_for_host(host: &str) -> (Vec<String>, Vec<String>) {
+/// 阶段 0 为默认 1 系端口（11117）及显式自定义端口，
+/// 阶段 1 为旧 2 系端口（21117），阶段 2 为旧 3 系端口（31117）。
+/// 显式写了端口族主端口的地址按新到旧生成三阶段（兼容旧配置）；
+/// 显式写了非端口族自定义端口的地址只保留原端口，不做端口族回退。
+pub fn relay_port_phases_for_host(host: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let trimmed = host.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let primary = hbb_common::socket_client::check_port(trimmed, RELAY_PORT).to_lowercase();
-    let legacy_port = RELAY_PORT - 10000;
-    let fallback = if legacy_port > 0 {
-        let fallback =
-            hbb_common::socket_client::increase_port(&primary, -10000).to_lowercase();
-        if fallback != primary && fallback != "[]" {
-            Some(fallback)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     match hbb_common::socket_client::split_host_port(trimmed).map(|(_, port)| port) {
-        Some(port) if port == RELAY_PORT => (vec![primary], fallback.into_iter().collect()),
-        Some(port) if port == legacy_port => (Vec::new(), vec![primary]),
-        Some(_) => (vec![primary], Vec::new()),
-        None => (vec![primary], fallback.into_iter().collect()),
+        Some(port) if !hbb_common::socket_client::is_port_family_main_port(port, RELAY_PORT) => {
+            (vec![primary], Vec::new(), Vec::new())
+        }
+        _ => {
+            let Some((host_without_port, _)) = hbb_common::socket_client::split_host_port(&primary)
+            else {
+                return (vec![primary], Vec::new(), Vec::new());
+            };
+            let mut phases: [Vec<String>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+            for (index, offset) in hbb_common::socket_client::PORT_FAMILY_OFFSETS
+                .iter()
+                .enumerate()
+            {
+                let port = RELAY_PORT + offset;
+                if port > 0 && port <= 65535 {
+                    phases[index].push(format!("{host_without_port}:{port}").to_lowercase());
+                }
+            }
+            let [phase0, phase1, phase2] = phases;
+            (phase0, phase1, phase2)
+        }
     }
 }
 
-/// 将一组候选中继地址拆成全局两个端口阶段（阶段 0 优先，阶段 1 兜底）。
+/// 将一组候选中继地址拆成全局三个端口阶段（阶段 0 优先，阶段 1/2 依次兜底）。
 /// 同一台服务器只保留首次出现的地址；阶段内保持调用方给定的顺序。
-pub fn relay_port_phases(hosts: &[String]) -> (Vec<String>, Vec<String>) {
+pub fn relay_port_phases(hosts: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
     use std::collections::HashSet;
     let mut phase0 = Vec::new();
     let mut phase1 = Vec::new();
+    let mut phase2 = Vec::new();
     let mut seen_servers = HashSet::new();
     let mut seen_phase0 = HashSet::new();
     let mut seen_phase1 = HashSet::new();
+    let mut seen_phase2 = HashSet::new();
     for raw in hosts {
         let trimmed = raw.trim().trim_end_matches('/');
         if trimmed.is_empty() {
@@ -1306,7 +1314,7 @@ pub fn relay_port_phases(hosts: &[String]) -> (Vec<String>, Vec<String>) {
         if !seen_servers.insert(server_key) {
             continue;
         }
-        let (p0, p1) = relay_port_phases_for_host(trimmed);
+        let (p0, p1, p2) = relay_port_phases_for_host(trimmed);
         for addr in p0 {
             if seen_phase0.insert(addr.clone()) {
                 phase0.push(addr);
@@ -1317,36 +1325,42 @@ pub fn relay_port_phases(hosts: &[String]) -> (Vec<String>, Vec<String>) {
                 phase1.push(addr);
             }
         }
+        for addr in p2 {
+            if seen_phase2.insert(addr.clone()) {
+                phase2.push(addr);
+            }
+        }
     }
-    (phase0, phase1)
+    (phase0, phase1, phase2)
 }
 
-/// 候选中显式写成旧中继端口（21117）的地址。
+/// 候选中显式写成旧中继端口（2 系 21117 / 3 系 31117）的地址。
 /// 这些是服务端明确下发的旧端口中继，不是 31117 不可达时的自动端口族回退；
 /// 探测和上报时必须始终保留，否则 31117 阶段有结果时会被整体丢弃。
-pub fn relay_explicit_legacy_addrs(hosts: &[String]) -> Vec<String> {
+/// 返回 (显式 2 系地址, 显式 3 系地址)。
+pub fn relay_explicit_legacy_addrs(hosts: &[String]) -> (Vec<String>, Vec<String>) {
     use std::collections::HashSet;
-    let legacy_port = RELAY_PORT - 10000;
-    if legacy_port <= 0 {
-        return Vec::new();
-    }
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let phase1_port = RELAY_PORT + 10000;
+    let phase2_port = RELAY_PORT + 20000;
+    let mut seen_phase1 = HashSet::new();
+    let mut seen_phase2 = HashSet::new();
+    let mut out_phase1 = Vec::new();
+    let mut out_phase2 = Vec::new();
     for raw in hosts {
         let trimmed = raw.trim().trim_end_matches('/');
         if trimmed.is_empty() {
             continue;
         }
         if let Some((_, port)) = hbb_common::socket_client::split_host_port(trimmed) {
-            if port == legacy_port {
-                let addr = crate::check_port(trimmed, RELAY_PORT).to_lowercase();
-                if seen.insert(addr.clone()) {
-                    out.push(addr);
-                }
+            let addr = crate::check_port(trimmed, RELAY_PORT).to_lowercase();
+            if port == phase1_port && seen_phase1.insert(addr.clone()) {
+                out_phase1.push(addr);
+            } else if port == phase2_port && seen_phase2.insert(addr.clone()) {
+                out_phase2.push(addr);
             }
         }
     }
-    out
+    (out_phase1, out_phase2)
 }
 
 /// 并发探测一组中继地址的 TCP 可达性与 RTT。
@@ -8267,19 +8281,27 @@ mod tests {
 
     #[test]
     fn test_port_family_candidates_normalizes_bare_ipv6_host() {
+        let family = |host: &str| {
+            vec![
+                format!("{host}:{RENDEZVOUS_PORT}"),
+                format!("{host}:{}", RENDEZVOUS_PORT + 10000),
+                format!("{host}:{}", RENDEZVOUS_PORT + 20000),
+            ]
+        };
         assert_eq!(
             socket_client::port_family_candidates("1:2", RENDEZVOUS_PORT),
-            vec![
-                format!("[1:2]:{RENDEZVOUS_PORT}"),
-                format!("[1:2]:{}", RENDEZVOUS_PORT - 10000)
-            ]
+            family("[1:2]")
         );
         assert_eq!(
             socket_client::port_family_candidates("example.com", RENDEZVOUS_PORT),
-            vec![
-                format!("example.com:{RENDEZVOUS_PORT}"),
-                format!("example.com:{}", RENDEZVOUS_PORT - 10000)
-            ]
+            family("example.com")
+        );
+        assert_eq!(
+            socket_client::port_family_candidates(
+                &format!("example.com:{}", RENDEZVOUS_PORT + 20000),
+                RENDEZVOUS_PORT
+            ),
+            family("example.com")
         );
         assert_eq!(
             socket_client::port_family_candidates("example.com:12345", RENDEZVOUS_PORT),
@@ -8289,34 +8311,36 @@ mod tests {
 
     #[test]
     fn test_relay_port_phases_for_host() {
+        let family = |host: &str| {
+            (
+                vec![format!("{host}:{RELAY_PORT}")],
+                vec![format!("{host}:{}", RELAY_PORT + 10000)],
+                vec![format!("{host}:{}", RELAY_PORT + 20000)],
+            )
+        };
         assert_eq!(
             relay_port_phases_for_host("example.com"),
-            (
-                vec![format!("example.com:{RELAY_PORT}")],
-                vec![format!("example.com:{}", RELAY_PORT - 10000)]
-            )
+            family("example.com")
         );
         assert_eq!(
             relay_port_phases_for_host(&format!("example.com:{RELAY_PORT}")),
-            (
-                vec![format!("example.com:{RELAY_PORT}")],
-                vec![format!("example.com:{}", RELAY_PORT - 10000)]
-            )
+            family("example.com")
         );
         assert_eq!(
-            relay_port_phases_for_host(&format!("example.com:{}", RELAY_PORT - 10000)),
-            (Vec::new(), vec![format!("example.com:{}", RELAY_PORT - 10000)])
+            relay_port_phases_for_host(&format!("example.com:{}", RELAY_PORT + 10000)),
+            family("example.com")
+        );
+        assert_eq!(
+            relay_port_phases_for_host(&format!("example.com:{}", RELAY_PORT + 20000)),
+            family("example.com")
         );
         assert_eq!(
             relay_port_phases_for_host("example.com:12345"),
-            (vec!["example.com:12345".to_string()], Vec::new())
+            (vec!["example.com:12345".to_string()], Vec::new(), Vec::new())
         );
         assert_eq!(
             relay_port_phases_for_host("[2001:db8::1]"),
-            (
-                vec![format!("[2001:db8::1]:{RELAY_PORT}")],
-                vec![format!("[2001:db8::1]:{}", RELAY_PORT - 10000)]
-            )
+            family("[2001:db8::1]")
         );
     }
 
@@ -8325,25 +8349,29 @@ mod tests {
         let hosts = vec![
             "relay-b.example.com".to_string(),
             "relay-a.example.com".to_string(),
-            "relay-b.example.com:31117".to_string(),
-            "relay-a.example.com:21117".to_string(),
+            format!("relay-b.example.com:{}", RELAY_PORT + 20000),
+            format!("relay-a.example.com:{}", RELAY_PORT + 10000),
         ];
         assert_eq!(
             relay_port_phases(&hosts),
             (
                 vec![
-                    "relay-b.example.com:31117".to_string(),
-                    "relay-a.example.com:31117".to_string()
+                    format!("relay-b.example.com:{RELAY_PORT}"),
+                    format!("relay-a.example.com:{RELAY_PORT}")
                 ],
                 vec![
-                    "relay-b.example.com:21117".to_string(),
-                    "relay-a.example.com:21117".to_string()
+                    format!("relay-b.example.com:{}", RELAY_PORT + 10000),
+                    format!("relay-a.example.com:{}", RELAY_PORT + 10000)
+                ],
+                vec![
+                    format!("relay-b.example.com:{}", RELAY_PORT + 20000),
+                    format!("relay-a.example.com:{}", RELAY_PORT + 20000)
                 ]
             )
         );
         assert_eq!(
             relay_port_phases(&["relay.example.com:12345".to_string()]),
-            (vec!["relay.example.com:12345".to_string()], Vec::new())
+            (vec!["relay.example.com:12345".to_string()], Vec::new(), Vec::new())
         );
     }
 
@@ -8352,19 +8380,25 @@ mod tests {
         let hosts = vec![
             "relay-a.example.com".to_string(),
             format!("relay-b.example.com:{RELAY_PORT}"),
-            format!("relay-c.example.com:{}", RELAY_PORT - 10000),
+            format!("relay-c.example.com:{}", RELAY_PORT + 10000),
             "Relay-C.Example.COM:21117".to_string(),
             "relay-d.example.com:12345".to_string(),
             "[2001:db8::1]:21117".to_string(),
+            format!("relay-e.example.com:{}", RELAY_PORT + 20000),
+            "Relay-E.Example.COM:31117".to_string(),
         ];
         assert_eq!(
             relay_explicit_legacy_addrs(&hosts),
-            vec![
-                "relay-c.example.com:21117".to_string(),
-                "[2001:db8::1]:21117".to_string()
-            ]
+            (
+                vec![
+                    "relay-c.example.com:21117".to_string(),
+                    "[2001:db8::1]:21117".to_string()
+                ],
+                vec!["relay-e.example.com:31117".to_string()]
+            )
         );
-        assert!(relay_explicit_legacy_addrs(&["relay-a.example.com".to_string()]).is_empty());
+        assert!(relay_explicit_legacy_addrs(&["relay-a.example.com".to_string()]).0.is_empty());
+        assert!(relay_explicit_legacy_addrs(&["relay-a.example.com".to_string()]).1.is_empty());
     }
 
     #[tokio::test]
