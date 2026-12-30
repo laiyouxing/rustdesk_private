@@ -5,6 +5,9 @@ use std::{
 };
 
 #[cfg(not(any(target_os = "ios")))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(not(any(target_os = "ios")))]
 use crate::{ui_interface::get_builtin_option, Connection};
 use hbb_common::{
     base64::Engine as _,
@@ -19,11 +22,27 @@ const TIME_HEARTBEAT: Duration = Duration::from_secs(15);
 const UPLOAD_SYSINFO_TIMEOUT: Duration = Duration::from_secs(120);
 const UPLOAD_RETRY_ON_FAILURE: Duration = Duration::from_secs(15);
 const TIME_CONN: Duration = Duration::from_secs(3);
+const API_FAILURE_RECOVERY_THRESHOLD: u32 = 3;
+const API_CACHE_RESET_INTERVAL: Duration = Duration::from_secs(60);
+const API_HEALTH_STALE_AFTER: Duration = Duration::from_secs(120);
 
 #[cfg(not(any(target_os = "ios")))]
 lazy_static::lazy_static! {
     static ref SENDER : Mutex<broadcast::Sender<Vec<i32>>> = Mutex::new(start_hbbs_sync());
     static ref PRO: Arc<Mutex<bool>> = Default::default();
+    static ref SYNC_HEALTH: Mutex<ApiHealth> = Mutex::new(ApiHealth::default());
+}
+
+#[cfg(not(any(target_os = "ios")))]
+static API_SYNC_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(any(target_os = "ios")))]
+#[derive(Default)]
+struct ApiHealth {
+    last_ok: Option<Instant>,
+    last_failure: Option<Instant>,
+    consecutive_failures: u32,
+    last_cache_reset: Option<Instant>,
 }
 
 static SERVER_HOSTNAME: Mutex<String> = Mutex::new(String::new());
@@ -124,6 +143,9 @@ async fn start_hbbs_sync_async() {
         tokio::select! {
             _ = interval.tick() => {
                 let url = heartbeat_url();
+                let stop_service =
+                    config::option2bool("stop-service", &Config::get_option("stop-service"));
+                API_SYNC_ACTIVE.store(!url.is_empty() && !stop_service, Ordering::Relaxed);
                 if url != last_heartbeat_url {
                     // 切换服务器（含切回公共服务器或清空配置）时先清掉上一个服务器的
                     // hostname，避免旧名称残留到下一次心跳响应。
@@ -135,7 +157,7 @@ async fn start_hbbs_sync_async() {
                     *PRO.lock().unwrap() = false;
                     continue;
                 }
-                if config::option2bool("stop-service", &Config::get_option("stop-service")) {
+                if stop_service {
                     continue;
                 }
                 let conns = Connection::alive_conns();
@@ -163,13 +185,17 @@ async fn start_hbbs_sync_async() {
                 let hostname_changed = !device_name.is_empty() && device_name != info_uploaded.last_hostname;
                 // Though the username comparison is only necessary on Windows,
                 // we still keep the comparison on other platforms for consistency.
-                let upload_ready = if info_uploaded.uploaded {
-                    info_uploaded.last_uploaded.map(|x| x.elapsed() >= UPLOAD_SYSINFO_TIMEOUT).unwrap_or(true)
-                } else {
-                    let normal_ready = info_uploaded.last_uploaded.map(|x| x.elapsed() >= UPLOAD_SYSINFO_TIMEOUT).unwrap_or(true);
-                    let failed_ready = info_uploaded.last_failed.map(|x| x.elapsed() >= UPLOAD_RETRY_ON_FAILURE).unwrap_or(true);
-                    normal_ready || failed_ready
-                };
+                let normal_ready = info_uploaded
+                    .last_uploaded
+                    .map(|x| x.elapsed() >= UPLOAD_SYSINFO_TIMEOUT)
+                    .unwrap_or(true);
+                let failed_ready = info_uploaded
+                    .last_failed
+                    .map(|x| x.elapsed() >= UPLOAD_RETRY_ON_FAILURE)
+                    .unwrap_or(true);
+                // 失败后的重试必须等 UPLOAD_RETRY_ON_FAILURE，避免 API 长期断连时
+                // 每 3s 的 tick 都重复发起会超时的 sysinfo 请求（进而拖住同步循环）。
+                let upload_ready = normal_ready && failed_ready;
                 let need_upload = (!info_uploaded.uploaded || info_uploaded.username.as_ref() != Some(&sys_username) || hostname_changed) && upload_ready;
                 if need_upload {
                     v["version"] = json!(crate::VERSION);
@@ -231,16 +257,18 @@ async fn start_hbbs_sync_async() {
                         let ver = config::Status::get("sysinfo_ver"); // sysinfo_ver is the version of sysinfo on server's side
                         if hash == old_hash {
                             // When the api doesn't exist, Ok("") will be returned in test.
-                            let samever = match crate::post_request(url.replace("heartbeat", "sysinfo_ver"), "".to_owned(), "").await {
-                                Ok(x)  => {
-                                    sysinfo_ver = x.clone();
-                                    *PRO.lock().unwrap() = true;
-                                    x == ver
-                                }
-                                _ => {
-                                    false // to make sure Pro can be assigned in below post for old
-                                            // hbbs pro not supporting sysinfo_ver, use false for ensuring
-                                }
+                        let samever = match crate::post_request(url.replace("heartbeat", "sysinfo_ver"), "".to_owned(), "").await {
+                            Ok(x)  => {
+                                mark_api_success();
+                                sysinfo_ver = x.clone();
+                                *PRO.lock().unwrap() = true;
+                                x == ver
+                            }
+                            Err(_) => {
+                                mark_api_failure();
+                                false // to make sure Pro can be assigned in below post for old
+                                        // hbbs pro not supporting sysinfo_ver, use false for ensuring
+                            }
                             };
                             if samever {
                                 info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username, device_name.clone());
@@ -251,6 +279,7 @@ async fn start_hbbs_sync_async() {
                     }
                     match crate::post_request(url.replace("heartbeat", "sysinfo"), v, "").await {
                         Ok(x)  => {
+                            mark_api_success();
                             if x == "SYSINFO_UPDATED" {
                                 info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username, device_name.clone());
                                 log::info!("sysinfo updated");
@@ -266,12 +295,24 @@ async fn start_hbbs_sync_async() {
                                 info_uploaded.last_failed = Some(Instant::now());
                             }
                         }
-                        _ => {
+                        Err(_) => {
+                            mark_api_failure();
                             info_uploaded.last_failed = Some(Instant::now());
                         }
                     }
                 }
-                if conns.is_empty() && last_sent.map(|x| x.elapsed() < TIME_HEARTBEAT).unwrap_or(false) {
+                let (consecutive_failures, last_failure) = api_health_snapshot();
+                let retry_delay =
+                    heartbeat_retry_delay(consecutive_failures, conns.is_empty());
+                let last_attempt = if consecutive_failures > 0 {
+                    last_failure
+                } else {
+                    last_sent
+                };
+                if last_attempt
+                    .map(|x| x.elapsed() < retry_delay)
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 last_sent = Some(Instant::now());
@@ -285,6 +326,7 @@ async fn start_hbbs_sync_async() {
                 let modified_at = LocalConfig::get_option("strategy_timestamp").parse::<i64>().unwrap_or(0);
                 v["modified_at"] = json!(modified_at);
                 if let Ok(s) = crate::post_request(url.clone(), v.to_string(), "").await {
+                    mark_api_success();
                     // api-server 连接成功（含掉线重连后恢复）：顺带刷新打洞地址
                     // 上报——事件触发式，内部有 30s 节流，不会每次心跳都打 API。
                     // 控制端连接时带 target 的上报不走节流，不受影响。
@@ -318,6 +360,8 @@ async fn start_hbbs_sync_async() {
                             }
                         }
                     }
+                } else {
+                    mark_api_failure();
                 }
             }
         }
@@ -358,4 +402,125 @@ fn handle_config_options(config_options: HashMap<String, String>) {
 #[cfg(not(any(target_os = "ios")))]
 pub fn is_pro() -> bool {
     PRO.lock().unwrap().clone()
+}
+
+#[cfg(not(any(target_os = "ios")))]
+fn mark_api_success() {
+    let previous_failures = if let Ok(mut health) = SYNC_HEALTH.lock() {
+        let previous = health.consecutive_failures;
+        health.last_ok = Some(Instant::now());
+        health.last_failure = None;
+        health.consecutive_failures = 0;
+        health.last_cache_reset = None;
+        previous
+    } else {
+        0
+    };
+    if previous_failures >= API_FAILURE_RECOVERY_THRESHOLD {
+        log::info!(
+            "API sync recovered after {} consecutive failures",
+            previous_failures
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "ios")))]
+fn mark_api_failure() {
+    let (failures, should_reset) = if let Ok(mut health) = SYNC_HEALTH.lock() {
+        let now = Instant::now();
+        health.last_failure = Some(now);
+        health.consecutive_failures = health.consecutive_failures.saturating_add(1);
+        let should_reset = health.consecutive_failures >= API_FAILURE_RECOVERY_THRESHOLD
+            && health
+                .last_cache_reset
+                .map(|t| t.elapsed() >= API_CACHE_RESET_INTERVAL)
+                .unwrap_or(true);
+        if should_reset {
+            health.last_cache_reset = Some(now);
+        }
+        (health.consecutive_failures, should_reset)
+    } else {
+        (0, false)
+    };
+    if should_reset {
+        hbb_common::tls::reset_tls_cache();
+        crate::hbbs_http::http_client::reset_async_client_cache();
+        log::warn!(
+            "API sync failed {} consecutive times, reset TLS and HTTP client caches to retry",
+            failures
+        );
+    }
+}
+
+#[cfg(not(any(target_os = "ios")))]
+fn api_health_snapshot() -> (u32, Option<Instant>) {
+    if let Ok(health) = SYNC_HEALTH.lock() {
+        (health.consecutive_failures, health.last_failure)
+    } else {
+        (0, None)
+    }
+}
+
+/// 供 API guard 判断是否需要对长期断连执行兜底。
+///
+/// 保持 `PRO` 原本的语义不变（仍供 `hide_cm`、CM 错误上报等使用），
+/// 这里单独跟踪 API 同步健康状态：仅在已配置自定义 API 且服务未停止时
+/// 才认为需要恢复；PRO 未就绪，或连续失败达到阈值/心跳过期都需要恢复。
+#[cfg(not(any(target_os = "ios")))]
+pub fn api_recovery_needed() -> bool {
+    if !API_SYNC_ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !is_pro() {
+        return true;
+    }
+    let healthy = if let Ok(health) = SYNC_HEALTH.lock() {
+        let recently_ok = health
+            .last_ok
+            .map(|t| t.elapsed() <= API_HEALTH_STALE_AFTER)
+            .unwrap_or(false);
+        recently_ok && health.consecutive_failures < API_FAILURE_RECOVERY_THRESHOLD
+    } else {
+        false
+    };
+    !healthy
+}
+
+#[cfg(not(any(target_os = "ios")))]
+fn heartbeat_retry_delay(consecutive_failures: u32, conns_empty: bool) -> Duration {
+    let base = if conns_empty {
+        TIME_HEARTBEAT
+    } else {
+        TIME_CONN
+    };
+    if consecutive_failures == 0 {
+        return base;
+    }
+    let mut delay = TIME_CONN;
+    let mut remaining = consecutive_failures.saturating_sub(1);
+    while remaining > 0 && delay < TIME_HEARTBEAT {
+        delay = delay * 2;
+        remaining -= 1;
+    }
+    if conns_empty {
+        TIME_HEARTBEAT
+    } else {
+        delay.min(TIME_HEARTBEAT)
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "ios"))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_heartbeat_retry_delay() {
+        assert_eq!(heartbeat_retry_delay(0, false), TIME_CONN);
+        assert_eq!(heartbeat_retry_delay(0, true), TIME_HEARTBEAT);
+        assert_eq!(heartbeat_retry_delay(1, false), TIME_CONN);
+        assert_eq!(heartbeat_retry_delay(2, false), TIME_CONN * 2);
+        assert_eq!(heartbeat_retry_delay(3, false), TIME_CONN * 4);
+        assert_eq!(heartbeat_retry_delay(4, false), TIME_HEARTBEAT);
+        assert_eq!(heartbeat_retry_delay(2, true), TIME_HEARTBEAT);
+    }
 }

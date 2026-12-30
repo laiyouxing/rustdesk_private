@@ -111,15 +111,19 @@ impl RendezvousMediator {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         tokio::spawn(async move {
             let check_interval = Duration::from_secs(5);
-            let cm_fallback_interval = Duration::from_secs(30);
+            let initial_cm_fallback_interval = Duration::from_secs(30);
+            let max_cm_fallback_interval = Duration::from_secs(300);
             // Warmup: give the sync thread time to connect normally
             tokio::time::sleep(Duration::from_secs(10)).await;
-            let mut last_cm = Instant::now() - cm_fallback_interval;
+            let mut last_cm = Instant::now() - initial_cm_fallback_interval;
+            let mut cm_fallback_interval = initial_cm_fallback_interval;
             loop {
                 tokio::time::sleep(check_interval).await;
-                if crate::hbbs_http::sync::is_pro() {
-                    // API is connected and healthy, reset fallback timer
+                if !crate::hbbs_http::sync::api_recovery_needed() {
+                    // API is connected and healthy (or sync is intentionally inactive),
+                    // reset the fallback timer and backoff.
                     last_cm = Instant::now();
+                    cm_fallback_interval = initial_cm_fallback_interval;
                     continue;
                 }
                 if !crate::is_server() {
@@ -127,11 +131,15 @@ impl RendezvousMediator {
                 }
                 log::debug!("API guard: sync API still not connected");
                 if last_cm.elapsed() >= cm_fallback_interval {
+                    let next_retry =
+                        (cm_fallback_interval * 2).min(max_cm_fallback_interval);
                     log::warn!(
-                        "API guard: sync API not connected for >{}s, popping CM window as fallback",
-                        cm_fallback_interval.as_secs()
+                        "API guard: sync API unhealthy for >{}s, popping CM window as fallback (next retry in {}s)",
+                        cm_fallback_interval.as_secs(),
+                        next_retry.as_secs()
                     );
                     last_cm = Instant::now();
+                    cm_fallback_interval = next_retry;
                     #[cfg(windows)]
                     {
                         crate::platform::windows::send_message_to_hnwd(

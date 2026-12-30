@@ -176,6 +176,18 @@ pub fn create_http_client_async(
     client
 }
 
+/// 清空进程级异步 HTTP client 缓存。
+///
+/// 用于 API 长时间断连后丢弃可能已失效的连接池、DNS/TLS 选择等状态，
+/// 让下一次请求重新建连（包括重新走 TLS 探测与代理配置）。
+pub fn reset_async_client_cache() {
+    if let Ok(mut cache) = ASYNC_CLIENT_CACHE.lock() {
+        if let Some(map) = cache.as_mut() {
+            map.clear();
+        }
+    }
+}
+
 /// Plain（http）下 `danger_accept_invalid_cert` 对客户端构造没有任何影响，
 /// 归一化为 false：否则同一逻辑客户端会因调用方传值不同（心跳用缓存值、
 /// 打洞上报硬编码 true）而缓存成多份、各占一条连接。
