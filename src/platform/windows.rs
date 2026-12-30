@@ -1784,18 +1784,23 @@ pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
 
 fn write_cmds(cmds: String, ext: &str, tip: &str) -> ResultType<std::path::PathBuf> {
     let mut cmds = cmds;
-    let mut tmp = std::env::temp_dir();
-    // When dir contains these characters, the bat file will not execute in elevated mode.
-    if vec!["&", "@", "^"]
-        .drain(..)
-        .any(|s| tmp.to_string_lossy().to_string().contains(s))
-    {
-        if let Ok(dir) = user_accessible_folder() {
-            tmp = dir;
-        }
-    }
+    let mut tmp = get_cmds_dir(tip);
     tmp.push(format!("{}_{}.{}", crate::get_app_name(), tip, ext));
-    let mut file = std::fs::File::create(&tmp)?;
+    let mut file = match std::fs::File::create(&tmp) {
+        Ok(file) => file,
+        Err(err) if is_update_tip(tip) => {
+            log::warn!(
+                "Failed to create {} script at {:?}: {}, falling back to temp dir",
+                tip,
+                tmp,
+                err
+            );
+            tmp = default_cmds_dir();
+            tmp.push(format!("{}_{}.{}", crate::get_app_name(), tip, ext));
+            std::fs::File::create(&tmp)?
+        }
+        Err(err) => return Err(err.into()),
+    };
     if ext == "bat" {
         let tmp2 = get_undone_file(&tmp)?;
         std::fs::File::create(&tmp2).ok();
@@ -1819,6 +1824,48 @@ if exist \"{path}\" del /f /q \"{path}\"
     }
     file.sync_all()?;
     return Ok(tmp);
+}
+
+fn is_update_tip(tip: &str) -> bool {
+    matches!(tip, "update" | "update-msi")
+}
+
+fn is_cmds_dir_supported(dir: &Path) -> bool {
+    // When dir contains these characters, the bat file will not execute in elevated mode.
+    let dir = dir.to_string_lossy();
+    !dir.contains('&') && !dir.contains('@') && !dir.contains('^')
+}
+
+fn default_cmds_dir() -> PathBuf {
+    let mut tmp = std::env::temp_dir();
+    if !is_cmds_dir_supported(&tmp) {
+        if let Ok(dir) = user_accessible_folder() {
+            tmp = dir;
+        }
+    }
+    tmp
+}
+
+fn get_update_cmds_dir() -> Option<PathBuf> {
+    let (_, path, _, _) = get_install_info();
+    if path.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(path);
+    if dir.is_dir() && is_cmds_dir_supported(&dir) {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn get_cmds_dir(tip: &str) -> PathBuf {
+    if is_update_tip(tip) {
+        if let Some(dir) = get_update_cmds_dir() {
+            return dir;
+        }
+    }
+    default_cmds_dir()
 }
 
 fn to_le(v: &mut [u16]) -> &[u8] {
