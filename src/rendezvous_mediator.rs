@@ -1444,7 +1444,7 @@ impl Drop for CheckIfResendPk {
 }
 
 /// Test TCP latency to each relay server and return them sorted by RTT (fastest first).
-/// Returns (sorted_hosts, sorted_rtts_ms). Hosts include port (e.g., "host:21117").
+/// Returns (sorted_hosts, sorted_rtts_ms). Hosts include port (e.g., "host:11117").
 /// Only reachable relays are returned; an empty result means none of the candidates
 /// are reachable from this side.
 async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i32>) {
@@ -1453,35 +1453,26 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
     }
 
     // 全局按端口族分阶段探测：先把所有候选的 1 系端口（11117）都测完，
-    // 全不可达时再统一回退到 2 系端口（21117），仍不可达才测 3 系（31117），
+    // 全不可达时再统一回退到 3 系端口（31117）。2 系端口已下线不再探测。
     // 避免同一轮候选里出现一部分走新端口、另一部分走旧端口的交叉结果。
-    let (phase0, phase1, phase2) = crate::common::relay_port_phases(relay_servers);
-    if phase0.is_empty() && phase1.is_empty() && phase2.is_empty() {
+    let (phase0, phase1) = crate::common::relay_port_phases(relay_servers);
+    if phase0.is_empty() && phase1.is_empty() {
         return (Vec::new(), Vec::new());
     }
 
-    // 显式写成旧端口族主端口（21117/31117）的候选是服务端明确下发的旧端口中继，
+    // 显式写成旧 3 系端口（31117）的候选是服务端明确下发的旧端口中继，
     // 不是本地端口族回退；必须始终探测并回传（即使 1 系阶段已有结果），否则只能
     // 访问旧端口的对端会看不到这些节点而无法连上。排序仍保证 1 系优先。
-    let (explicit_legacy_2, explicit_legacy_3) =
-        crate::common::relay_explicit_legacy_addrs(relay_servers);
-    let explicit_legacy_2_set: std::collections::HashSet<String> =
-        explicit_legacy_2.iter().cloned().collect();
+    let explicit_legacy_3 = crate::common::relay_explicit_legacy_addrs(relay_servers);
     let explicit_legacy_3_set: std::collections::HashSet<String> =
         explicit_legacy_3.iter().cloned().collect();
-    let fallback_phase1: Vec<String> = phase1
-        .iter()
-        .filter(|addr| !explicit_legacy_2_set.contains(*addr))
-        .cloned()
-        .collect();
-    let fallback_phase2: Vec<String> = phase2
+    let fallback_phase3: Vec<String> = phase1
         .iter()
         .filter(|addr| !explicit_legacy_3_set.contains(*addr))
         .cloned()
         .collect();
-    let (phase0_results, explicit2_results, explicit3_results) = tokio::join!(
+    let (phase0_results, explicit3_results) = tokio::join!(
         crate::common::probe_relay_addrs(&phase0, 2000),
-        crate::common::probe_relay_addrs(&explicit_legacy_2, 2000),
         crate::common::probe_relay_addrs(&explicit_legacy_3, 2000),
     );
     let mut phase0_reachable: Vec<(String, i32)> = Vec::new();
@@ -1497,24 +1488,11 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
         }
     }
     let mut phase1_reachable: Vec<(String, i32)> = Vec::new();
-    for (host, reachable, rtt_ms) in explicit2_results {
-        if reachable {
-            let rtt_ms = rtt_ms as i32;
-            log::debug!("Relay {} latency: {}ms", host, rtt_ms);
-            phase1_reachable.push((host, rtt_ms));
-        } else {
-            log::debug!(
-                "Relay {} unreachable from B (explicit legacy 2系 port), dropped",
-                host
-            );
-        }
-    }
-    let mut phase2_reachable: Vec<(String, i32)> = Vec::new();
     for (host, reachable, rtt_ms) in explicit3_results {
         if reachable {
             let rtt_ms = rtt_ms as i32;
             log::debug!("Relay {} latency: {}ms", host, rtt_ms);
-            phase2_reachable.push((host, rtt_ms));
+            phase1_reachable.push((host, rtt_ms));
         } else {
             log::debug!(
                 "Relay {} unreachable from B (explicit legacy 3系 port), dropped",
@@ -1522,40 +1500,21 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
             );
         }
     }
-    if phase0_reachable.is_empty() && !fallback_phase1.is_empty() {
+    if phase0_reachable.is_empty() && !fallback_phase3.is_empty() {
         if !phase0.is_empty() {
             log::info!(
-                "B: no relay reachable on 1系 port phase ({} candidate address(es)), probing fallback 2系 phase ({} candidate address(es))",
+                "B: no relay reachable on 1系 port phase ({} candidate address(es)), probing fallback 3系 phase ({} candidate address(es))",
                 phase0.len(),
-                fallback_phase1.len()
+                fallback_phase3.len()
             );
         }
         for (host, reachable, rtt_ms) in
-            crate::common::probe_relay_addrs(&fallback_phase1, 2000).await
+            crate::common::probe_relay_addrs(&fallback_phase3, 2000).await
         {
             if reachable {
                 let rtt_ms = rtt_ms as i32;
                 log::debug!("Relay {} latency: {}ms", host, rtt_ms);
                 phase1_reachable.push((host, rtt_ms));
-            } else {
-                log::debug!("Relay {} unreachable from B (fallback 2系 port)", host);
-            }
-        }
-    }
-    if phase0_reachable.is_empty() && phase1_reachable.is_empty() && !fallback_phase2.is_empty() {
-        if !phase0.is_empty() || !phase1.is_empty() {
-            log::info!(
-                "B: no relay reachable on 1系/2系 phases, probing fallback 3系 phase ({} candidate address(es))",
-                fallback_phase2.len()
-            );
-        }
-        for (host, reachable, rtt_ms) in
-            crate::common::probe_relay_addrs(&fallback_phase2, 2000).await
-        {
-            if reachable {
-                let rtt_ms = rtt_ms as i32;
-                log::debug!("Relay {} latency: {}ms", host, rtt_ms);
-                phase2_reachable.push((host, rtt_ms));
             } else {
                 log::debug!("Relay {} unreachable from B (fallback 3系 port)", host);
             }
@@ -1564,20 +1523,14 @@ async fn sort_relays_by_latency(relay_servers: &[String]) -> (Vec<String>, Vec<i
 
     phase0_reachable.sort_by(|a, b| a.1.cmp(&b.1));
     phase1_reachable.sort_by(|a, b| a.1.cmp(&b.1));
-    phase2_reachable.sort_by(|a, b| a.1.cmp(&b.1));
     let sorted = if !phase0_reachable.is_empty() {
-        // 1 系阶段可达：1 系候选在前，显式旧端口中继附在后面，供 A 按自身阶段取用。
+        // 1 系阶段可达：1 系候选在前，显式旧 3 系端口中继附在后面，供 A 按自身阶段取用。
         let mut all = phase0_reachable;
         all.extend(phase1_reachable);
-        all.extend(phase2_reachable);
-        all
-    } else if !phase1_reachable.is_empty() {
-        let mut all = phase1_reachable;
-        all.extend(phase2_reachable);
         all
     } else {
-        // 1、2 系全不可达：显式旧端口中继和同 host 的 3 系回退合并按 RTT 排序。
-        phase2_reachable
+        // 1 系不可达：显式旧 3 系中继和同 host 的 3 系回退合并按 RTT 排序。
+        phase1_reachable
     };
 
     if sorted.is_empty() {

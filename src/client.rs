@@ -774,7 +774,7 @@ impl Client {
         // 丢失、候选列表为空），此时直接拿空串建连只会得到一个无意义的失败，
         // 表现为"一直连不上"。依次回退：
         //   1) 客户端配置的 relay-server（管理员显式指定，优先级最高）；
-        //   2) hbbs 同主机的 21117 端口（标准部署中 hbbr 与 hbbs 同机）。
+        //   2) hbbs 同主机的 11117 端口（标准部署中 hbbr 与 hbbs 同机）。
         // 注意：这里只补"空"的情况，hbbs 给出了地址时行为完全不变。
         if relay_server.is_empty() {
             let mut fallbacks = Config::get_relay_servers();
@@ -815,10 +815,10 @@ impl Client {
             }
         }
         // 中继端口族全局分阶段：先并发探测所有候选的默认端口（1 系 11117，
-        // 以及显式自定义端口），全部不可达时再统一探测旧 2 系端口（21117），
-        // 再不行才统一探测更旧 3 系端口（31117），不在候选之间交叉尝试。
+        // 以及显式自定义端口），全部不可达时再统一探测旧 3 系端口（31117），
+        // 2 系端口已下线不再探测；不在候选之间交叉尝试。
         let phases = crate::common::relay_port_phases(&ordered_relays);
-        let non_empty_phases: Vec<Vec<String>> = [phases.0, phases.1, phases.2]
+        let non_empty_phases: Vec<Vec<String>> = [phases.0, phases.1]
             .into_iter()
             .filter(|phase| !phase.is_empty())
             .collect();
@@ -5062,22 +5062,20 @@ async fn select_best_relay(
     }
     if hosts.len() == 1 {
         // 单候选不在这里预探测；后续 relay fallback 会按全局端口阶段探测
-        // （先 1 系 11117/显式端口，全部不可达再统一回退 2 系/3 系）。
+        // （先 1 系 11117/显式端口，全部不可达再统一回退 3 系）。
         return vec![hosts[0].0.clone()];
     }
     // 中继端口族全局分阶段：所有候选先测默认端口（1 系 11117 或其他显式端口），
-    // 全部不可达再统一测旧 2 系端口（21117），仍不可达才测 3 系端口（31117），
+    // 全部不可达再统一测旧 3 系端口（31117），2 系端口已下线不再探测；
     // 不在候选之间交叉尝试不同端口。
-    let mut phase_targets: [Vec<(String, String, i32)>; 3] =
-        [Vec::new(), Vec::new(), Vec::new()];
-    let mut phase_indexes: [std::collections::HashMap<String, usize>; 3] = [
-        std::collections::HashMap::new(),
+    let mut phase_targets: [Vec<(String, String, i32)>; 2] = [Vec::new(), Vec::new()];
+    let mut phase_indexes: [std::collections::HashMap<String, usize>; 2] = [
         std::collections::HashMap::new(),
         std::collections::HashMap::new(),
     ];
     for (host, b_rtt) in hosts {
-        let (p0, p1, p2) = crate::common::relay_port_phases_for_host(&host);
-        for (phase_index, addrs) in [p0, p1, p2].into_iter().enumerate() {
+        let (p0, p1) = crate::common::relay_port_phases_for_host(&host);
+        for (phase_index, addrs) in [p0, p1].into_iter().enumerate() {
             for addr in addrs {
                 if let Some(&idx) = phase_indexes[phase_index].get(&addr) {
                     // 若显式旧端口候选与无端口候选的自动回退落到同一地址，
@@ -5107,35 +5105,24 @@ async fn select_best_relay(
             .collect()
     }
 
-    let [phase0_targets, phase1_targets, phase2_targets] = phase_targets;
+    let [phase0_targets, phase1_targets] = phase_targets;
     let phase0_len = phase0_targets.len();
     let phase1_len = phase1_targets.len();
-    let phase2_len = phase2_targets.len();
     log::info!(
-        "A probing relay candidates: {} default-port(1系) address(es), {} legacy(2系) address(es), {} legacy(3系) address(es)",
+        "A probing relay candidates: {} default-port(1系) address(es), {} legacy(3系) address(es)",
         phase0_len,
-        phase1_len,
-        phase2_len
+        phase1_len
     );
     let mut results = probe_targets(phase0_targets).await;
     if !results.iter().any(|(_, _, _, ok, _)| *ok) && !phase1_targets.is_empty() {
         if phase0_len > 0 {
             log::info!(
-                "A: no relay reachable on default port phase ({} candidate address(es)), probing legacy 2系 phase ({} candidate address(es))",
+                "A: no relay reachable on default port phase ({} candidate address(es)), probing legacy 3系 phase ({} candidate address(es))",
                 phase0_len,
                 phase1_len
             );
         }
         results = probe_targets(phase1_targets).await;
-    }
-    if !results.iter().any(|(_, _, _, ok, _)| *ok) && !phase2_targets.is_empty() {
-        if phase0_len > 0 || phase1_len > 0 {
-            log::info!(
-                "A: no relay reachable on 1系/2系 phases, probing legacy 3系 phase ({} candidate address(es))",
-                phase2_len
-            );
-        }
-        results = probe_targets(phase2_targets).await;
     }
     // B 侧只上报"候选列表"里各中继的 RTT，**不含主中继**（hbbs 把主中继单独放在
     // relay_server 字段）。若对主中继按 B=0 计，会让它凭空占优、把真正更近的
