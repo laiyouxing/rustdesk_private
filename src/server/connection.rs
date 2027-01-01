@@ -1664,7 +1664,21 @@ impl Connection {
                         match frame_type {
                             pf_proto::FRAME_OPEN => {
                                 if channels.contains(channel_id) {
-                                    bail!("端口转发通道 ID 重复：{channel_id}");
+                                    let msg = format!("端口转发通道 ID 重复：{channel_id}");
+                                    log::warn!("port forward mux: {msg}");
+                                    let frame = pf_proto::encode_frame(
+                                        pf_proto::FRAME_ERROR,
+                                        channel_id,
+                                        msg.as_bytes(),
+                                    )?;
+                                    match timeout(10_000, self.stream.send_raw(frame))
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(err)) => bail!("端口转发写通道失败：{err}"),
+                                        Err(_) => bail!("端口转发写通道超时"),
+                                    }
+                                    continue;
                                 }
                                 if channels.len() >= pf_proto::MAX_CHANNELS {
                                     let msg = format!(
@@ -1712,10 +1726,13 @@ impl Connection {
                                 }
                             }
                             pf_proto::FRAME_ERROR => {
-                                bail!(
-                                    "对端关闭端口转发通道：{}",
-                                    String::from_utf8_lossy(&payload)
+                                let msg = String::from_utf8_lossy(&payload).to_string();
+                                log::warn!(
+                                    "port forward mux: channel {channel_id} error from peer: {msg}"
                                 );
+                                if let Some(channel) = channels.get(channel_id) {
+                                    let _ = channel.tx.send(ChannelCommand::Error(msg));
+                                }
                             }
                             _ => bail!("未知端口转发帧类型：{frame_type}"),
                         }

@@ -1866,6 +1866,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
 
     fn report_punch_status(&self, status: &str, info: &str) {
         self.ui_handler.set_punch_status(status, info);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.is_port_forward() {
             crate::port_forward::status_set_punch(&self.get_id(), status, info);
         }

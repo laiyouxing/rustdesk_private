@@ -252,6 +252,7 @@ fn status_set_closed(peer_id: &str, nbytes: u64) {
 
 fn status_set_error(peer_id: &str, err: &str) {
     with_status(peer_id, |s| {
+        s.ready = false;
         s.last_error = err.to_owned();
         s.failed = true;
     });
@@ -720,9 +721,6 @@ async fn establish_and_attach(
                     }
                 }
             } else {
-                let direct = conn.direct;
-                let secure = conn.secure;
-                status_set_connected(id, direct, secure, listen_port, remote_host, remote_port);
                 start_legacy_forward(
                     forward,
                     conn,
@@ -1168,20 +1166,28 @@ async fn run_local_mux_channel(
                 match res {
                     Some(Ok(bytes)) => {
                         nbytes = nbytes.saturating_add(bytes.len() as u64);
-                        let frame = match pf_proto::encode_frame(
-                            pf_proto::FRAME_DATA,
-                            channel_id,
-                            &bytes,
-                        ) {
-                            Ok(frame) => frame,
-                            Err(err) => {
-                                error = Some(err.to_string());
+                        let mut failed = false;
+                        for chunk in bytes.chunks(pf_proto::MAX_PAYLOAD) {
+                            let frame = match pf_proto::encode_frame(
+                                pf_proto::FRAME_DATA,
+                                channel_id,
+                                chunk,
+                            ) {
+                                Ok(frame) => frame,
+                                Err(err) => {
+                                    error = Some(err.to_string());
+                                    send_close = false;
+                                    failed = true;
+                                    break;
+                                }
+                            };
+                            if out_tx.send(frame).await.is_err() {
                                 send_close = false;
+                                failed = true;
                                 break;
                             }
-                        };
-                        if out_tx.send(frame).await.is_err() {
-                            send_close = false;
+                        }
+                        if failed {
                             break;
                         }
                     }
