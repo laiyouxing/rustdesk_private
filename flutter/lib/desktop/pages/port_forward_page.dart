@@ -105,8 +105,9 @@ class _PortForwardPageState extends State<PortForwardPage>
       }
     });
     debugPrint("Port forward page init success with id ${widget.id}");
-    // 定时刷新隧道状态（直连/中继、流量）。1 秒一次足够，开销可忽略。
-    _statTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+    // 定时刷新隧道状态（阶段进展、直连/中继、流量）。500ms 刷新一次，
+    // 让连接/登录等阶段切换能及时显示出来；本地同步读取 JSON，开销很小。
+    _statTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (!mounted) return;
       refreshTunnelStatus();
     });
@@ -303,6 +304,13 @@ class _PortForwardPageState extends State<PortForwardPage>
     final remoteHost = (s['remote_host'] as String?) ?? '';
     final remotePort = (s['remote_port'] as num?)?.toInt() ?? 0;
     final lastError = (s['last_error'] as String?) ?? '';
+    final hasProgress = s.containsKey('step');
+    final rawStep = (s['step'] as num?)?.toInt() ?? 0;
+    final step = rawStep < 0 ? 0 : (rawStep > 4 ? 4 : rawStep);
+    final stageText = (s['stage_text'] as String?) ?? '';
+    final failed = s['failed'] == true;
+    final punchStatus = (s['punch_status'] as String?) ?? '';
+    final punchInfo = (s['punch_info'] as String?) ?? '';
 
     final bool noConn = active == 0;
     final color = noConn
@@ -374,7 +382,7 @@ class _PortForwardPageState extends State<PortForwardPage>
                   fontSize: 12, color: Theme.of(context).hintColor),
             ),
           ]),
-          if (!noConn && localPort > 0) ...[
+          if (localPort > 0) ...[
             const SizedBox(height: 3),
             Text(
               '本地 127.0.0.1:$localPort  →  $remoteHost:$remotePort',
@@ -382,6 +390,18 @@ class _PortForwardPageState extends State<PortForwardPage>
                   fontSize: 11,
                   fontFamily: 'monospace',
                   color: Theme.of(context).textTheme.bodySmall?.color),
+            ),
+          ],
+          if (hasProgress) ...[
+            const SizedBox(height: 5),
+            buildTunnelProgress(
+              context,
+              step,
+              failed,
+              stageText,
+              punchStatus,
+              punchInfo,
+              localPort,
             ),
           ],
           if (lastError.isNotEmpty) ...[
@@ -393,6 +413,103 @@ class _PortForwardPageState extends State<PortForwardPage>
           ],
         ],
       ),
+    );
+  }
+
+  /// 当前连接所处的 5 个阶段：本地监听 → 连接被控端 → 登录验证 → 隧道就绪 → 转发中。
+  /// 被控端连接期间把 Client::start 上报的打洞/中继子阶段也显示出来。
+  Widget buildTunnelProgress(
+    BuildContext context,
+    int step,
+    bool failed,
+    String stageText,
+    String punchStatus,
+    String punchInfo,
+    int localPort,
+  ) {
+    const labels = [
+      '本地监听',
+      '连接被控端',
+      '登录验证',
+      '隧道就绪',
+      '转发数据',
+    ];
+    const doneColor = Color(0xFF1B8A3A);
+    const activeColor = Color(0xFF007F00);
+    const errorColor = Color(0xFFB3261E);
+    String detailFor(int i) {
+      if (i < step) {
+        if (i == 0) return localPort > 0 ? '127.0.0.1:$localPort' : '';
+        if (i == 1) return '已连接被控端';
+        if (i == 2) return '验证通过';
+        if (i == 3) return '已就绪';
+        return '';
+      }
+      if (i == step) {
+        if (failed) return stageText;
+        if (i == 1 && punchInfo.isNotEmpty) {
+          final prefix = punchStatus == 'failed' ? '打洞失败' : '打洞/中继';
+          return stageText.isNotEmpty
+              ? '$stageText · $prefix：$punchInfo'
+              : '$prefix：$punchInfo';
+        }
+        return stageText;
+      }
+      return '';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: List.generate(labels.length, (i) {
+        final done = i < step;
+        final current = i == step;
+        final isError = current && failed;
+        final color = isError
+            ? errorColor
+            : done
+                ? doneColor
+                : current
+                    ? activeColor
+                    : Theme.of(context).hintColor;
+        final icon = isError
+            ? Icons.error
+            : done
+                ? Icons.check_circle
+                : current
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked;
+        final detail = detailFor(i);
+        return Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, size: 14, color: color),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  detail.isEmpty ? labels[i] : '${labels[i]}：$detail',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: isError
+                        ? errorColor
+                        : current
+                            ? activeColor
+                            : done
+                                ? Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.color
+                                : Theme.of(context).hintColor,
+                    fontWeight:
+                        (current || isError) ? FontWeight.w600 : FontWeight.normal,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      }),
     );
   }
 

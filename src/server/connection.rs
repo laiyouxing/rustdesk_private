@@ -20,6 +20,7 @@ use crate::{
     common::relay_phase3_punch_to_peer,
     display_service, ipc, privacy_mode, video_service, VERSION,
 };
+use crate::port_forward_proto::{self as pf_proto, ChannelCommand};
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use crate::{common::DEVICE_NAME, flutter::connection_manager::start_channel};
 use cidr_utils::cidr::IpCidr;
@@ -28,6 +29,7 @@ use hbb_common::platform::linux::run_cmds;
 #[cfg(target_os = "android")]
 use hbb_common::protobuf::EnumOrUnknown;
 use hbb_common::{
+    bytes::Bytes,
     config::decode_permanent_password_h1_from_storage,
     config::{self, keys, Config, TrustedDevice},
     fs::{self, can_enable_overwrite_detection, JobType},
@@ -40,6 +42,7 @@ use hbb_common::{
     tokio::{
         net::TcpStream,
         sync::mpsc,
+        task::JoinHandle,
         time::{self, Duration, Instant},
     },
     tokio_util::codec::{BytesCodec, Framed},
@@ -53,7 +56,7 @@ use serde_json::{json, value::Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::Ipv6Addr,
     num::NonZeroI64,
     path::PathBuf,
@@ -239,6 +242,7 @@ pub struct Connection {
     terminal: bool,
     port_forward_socket: Option<Framed<TcpStream, BytesCodec>>,
     port_forward_address: String,
+    port_forward_mux: bool,
     tx_to_cm: mpsc::UnboundedSender<ipc::Data>,
     authorized: bool,
     require_2fa: Option<totp_rs::TOTP>,
@@ -415,6 +419,57 @@ const FORWARD_BATCH_MAX: usize = 64 * 1024;
 // 最近会话免认证窗口：10 分钟内同一发起端+ID 重连自动放行（手动断开除外）
 const SESSION_TIMEOUT: Duration = Duration::from_secs(600);
 
+struct PortForwardMuxChannel {
+    tx: mpsc::UnboundedSender<ChannelCommand>,
+    task: JoinHandle<()>,
+}
+
+struct PortForwardMuxChannels {
+    map: HashMap<u32, PortForwardMuxChannel>,
+}
+
+impl PortForwardMuxChannels {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.map.contains_key(&id)
+    }
+
+    fn get(&self, id: u32) -> Option<&PortForwardMuxChannel> {
+        self.map.get(&id)
+    }
+
+    fn insert(&mut self, id: u32, tx: mpsc::UnboundedSender<ChannelCommand>, task: JoinHandle<()>) {
+        self.map.insert(id, PortForwardMuxChannel { tx, task });
+    }
+
+    fn remove(&mut self, id: u32) {
+        if let Some(channel) = self.map.remove(&id) {
+            channel.task.abort();
+        }
+    }
+
+    fn abort_all(&mut self) {
+        for (_, channel) in self.map.drain() {
+            channel.task.abort();
+        }
+    }
+}
+
+impl Drop for PortForwardMuxChannels {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
 impl Connection {
     pub async fn start(
         addr: SocketAddr,
@@ -478,6 +533,7 @@ impl Connection {
             terminal: false,
             port_forward_socket: None,
             port_forward_address: "".to_owned(),
+            port_forward_mux: false,
             tx_to_cm,
             authorized: false,
             keyboard: Self::permission(keys::OPTION_ENABLE_KEYBOARD, &control_permissions),
@@ -608,7 +664,7 @@ impl Connection {
         let mut last_recv_time = Instant::now();
 
         conn.stream.set_send_timeout(
-            if conn.file_transfer.is_some() || conn.port_forward_socket.is_some() || conn.terminal {
+            if conn.file_transfer.is_some() || conn.is_port_forward() || conn.terminal {
                 SEND_TIMEOUT_OTHER
             } else {
                 SEND_TIMEOUT_VIDEO
@@ -813,7 +869,7 @@ impl Connection {
                             if !conn.send_logon_response_and_keep_alive().await {
                                 break;
                             }
-                            if conn.port_forward_socket.is_some() {
+                            if conn.is_port_forward() {
                                 break;
                             }
                         }
@@ -1088,7 +1144,7 @@ impl Connection {
                                     if !conn.on_message(msg_in).await {
                                         break;
                                     }
-                                    if conn.port_forward_socket.is_some() && conn.authorized {
+                                    if conn.is_port_forward() && conn.authorized {
                                         log::info!("Port forward, last_test_delay is none: {}", conn.last_test_delay.is_none());
                                         // Avoid TestDelay reply injection into rdp data stream
                                         if conn.last_test_delay.is_none() {
@@ -1274,8 +1330,14 @@ impl Connection {
                             break;
                         }
                     }
-                    // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
-                    if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
+                    // 端口转发连接不发送 TestDelay：控制端在收到 LoginResponse 后就会跳出登录循环，
+                    // 之后到达的 TestDelay 不会有人回复，残留 reply 会卡住转发循环或污染裸数据流。
+                    let port_forward_requested = conn.is_port_forward()
+                        || matches!(
+                            conn.lr.union.as_ref(),
+                            Some(login_request::Union::PortForward(_))
+                        );
+                    if conn.last_test_delay.is_none() && !port_forward_requested {
                         conn.last_test_delay = Some(Instant::now());
                         let mut msg_out = Message::new();
                         msg_out.set_test_delay(TestDelay{
@@ -1460,6 +1522,9 @@ impl Connection {
         &mut self,
         rx_from_cm: &mut mpsc::UnboundedReceiver<Data>,
     ) -> ResultType<()> {
+        if self.port_forward_mux {
+            return self.try_port_forward_mux_loop(rx_from_cm).await;
+        }
         let mut last_recv_time = Instant::now();
         if let Some(mut forward) = self.port_forward_socket.take() {
             log::info!("Running port forwarding loop");
@@ -1553,6 +1618,276 @@ impl Connection {
             }
         }
         Ok(())
+    }
+
+    async fn try_port_forward_mux_loop(
+        &mut self,
+        rx_from_cm: &mut mpsc::UnboundedReceiver<Data>,
+    ) -> ResultType<()> {
+        log::info!("Running port forwarding mux loop");
+        self.stream.set_send_timeout(SEND_TIMEOUT_OTHER);
+        let mut last_recv_time = Instant::now();
+        let mut channels = PortForwardMuxChannels::new();
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<u32>();
+        let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
+        loop {
+            tokio::select! {
+                Some(data) = rx_from_cm.recv() => {
+                    match data {
+                        ipc::Data::Close => {
+                            bail!("Close requested from connection manager");
+                        }
+                        ipc::Data::CmErr(e) => {
+                            log::error!("Connection manager error: {e}");
+                            bail!("{e}");
+                        }
+                        _ => {}
+                    }
+                }
+                frame = out_rx.recv() => {
+                    let Some(frame) = frame else {
+                        bail!("端口转发输出通道已关闭");
+                    };
+                    last_recv_time = Instant::now();
+                    match timeout(10_000, self.stream.send_raw(frame)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => bail!("端口转发写通道失败：{err}"),
+                        Err(_) => bail!("端口转发写通道超时"),
+                    }
+                }
+                res = self.stream.next() => {
+                    if let Some(res) = res {
+                        last_recv_time = Instant::now();
+                        let bytes = res?;
+                        let (frame_type, channel_id, payload) = pf_proto::decode_frame(&bytes)?;
+                        match frame_type {
+                            pf_proto::FRAME_OPEN => {
+                                if channels.contains(channel_id) {
+                                    bail!("端口转发通道 ID 重复：{channel_id}");
+                                }
+                                if channels.len() >= pf_proto::MAX_CHANNELS {
+                                    let msg = format!(
+                                        "同时转发连接数已达上限（{}），已拒绝新的本地连接",
+                                        pf_proto::MAX_CHANNELS
+                                    );
+                                    let frame = pf_proto::encode_frame(
+                                        pf_proto::FRAME_ERROR,
+                                        channel_id,
+                                        msg.as_bytes(),
+                                    )?;
+                                    match timeout(10_000, self.stream.send_raw(frame))
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(err)) => bail!("端口转发写通道失败：{err}"),
+                                        Err(_) => bail!("端口转发写通道超时"),
+                                    }
+                                    continue;
+                                }
+                                let target = self.port_forward_address.clone();
+                                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                                let task = tokio::spawn(Self::run_port_forward_mux_channel(
+                                    channel_id,
+                                    target,
+                                    cmd_rx,
+                                    out_tx.clone(),
+                                    ctl_tx.clone(),
+                                ));
+                                channels.insert(channel_id, cmd_tx, task);
+                                log::debug!(
+                                    "port forward mux: opened channel {} ({} active)",
+                                    channel_id,
+                                    channels.len()
+                                );
+                            }
+                            pf_proto::FRAME_DATA => {
+                                if let Some(channel) = channels.get(channel_id) {
+                                    let _ = channel.tx.send(ChannelCommand::Data(payload.to_vec()));
+                                }
+                            }
+                            pf_proto::FRAME_CLOSE => {
+                                if let Some(channel) = channels.get(channel_id) {
+                                    let _ = channel.tx.send(ChannelCommand::Close);
+                                }
+                            }
+                            pf_proto::FRAME_ERROR => {
+                                bail!(
+                                    "对端关闭端口转发通道：{}",
+                                    String::from_utf8_lossy(&payload)
+                                );
+                            }
+                            _ => bail!("未知端口转发帧类型：{frame_type}"),
+                        }
+                    } else {
+                        bail!("Port forward stream reset by the peer");
+                    }
+                }
+                Some(channel_id) = ctl_rx.recv() => {
+                    channels.remove(channel_id);
+                    log::debug!(
+                        "port forward mux: channel {} closed ({} active)",
+                        channel_id,
+                        channels.len()
+                    );
+                }
+                _ = self.timer.tick() => {
+                    if last_recv_time.elapsed() >= H1 {
+                        bail!("Timeout");
+                    }
+                }
+                Ok(conns) = hbbs_rx.recv() => {
+                    if conns.contains(&self.inner.id) {
+                        bail!("Closed manually by the web console");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_port_forward_mux_channel(
+        channel_id: u32,
+        target: String,
+        mut cmd_rx: mpsc::UnboundedReceiver<ChannelCommand>,
+        out_tx: mpsc::Sender<Vec<u8>>,
+        ctl_tx: mpsc::UnboundedSender<u32>,
+    ) {
+        let mut send_close = false;
+        let mut error_frame: Option<Vec<u8>> = None;
+        let sock = match timeout(3000, TcpStream::connect(&target)).await {
+            Ok(Ok(sock)) => Some(sock),
+            Ok(Err(err)) => {
+                log::warn!("port forward mux: connect {target} failed: {err}");
+                let msg = format!("无法访问远程{target}. 请确保该服务可达/已打开。");
+                error_frame =
+                    pf_proto::encode_frame(pf_proto::FRAME_ERROR, channel_id, msg.as_bytes()).ok();
+                None
+            }
+            Err(_) => {
+                log::warn!("port forward mux: connect {target} timed out");
+                let msg = format!("无法访问远程{target}. 请确保该服务可达/已打开。");
+                error_frame =
+                    pf_proto::encode_frame(pf_proto::FRAME_ERROR, channel_id, msg.as_bytes()).ok();
+                None
+            }
+        };
+        if let Some(sock) = sock {
+            let mut forward = Framed::new(sock, BytesCodec::new());
+            'channel: loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(ChannelCommand::Data(data)) => {
+                                match timeout(SEND_TIMEOUT_OTHER, forward.send(Bytes::from(data))).await {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        log::debug!(
+                                            "port forward mux: target write failed on channel {channel_id}: {err}"
+                                        );
+                                        let msg = format!("写入目标服务失败：{err}");
+                                        error_frame = pf_proto::encode_frame(
+                                            pf_proto::FRAME_ERROR,
+                                            channel_id,
+                                            msg.as_bytes(),
+                                        )
+                                        .ok();
+                                        break 'channel;
+                                    }
+                                    Err(_) => {
+                                        log::debug!(
+                                            "port forward mux: target write timed out on channel {channel_id}"
+                                        );
+                                        let msg = "写入目标服务超时";
+                                        error_frame = pf_proto::encode_frame(
+                                            pf_proto::FRAME_ERROR,
+                                            channel_id,
+                                            msg.as_bytes(),
+                                        )
+                                        .ok();
+                                        break 'channel;
+                                    }
+                                }
+                            }
+                            Some(ChannelCommand::Close) | None => {
+                                send_close = false;
+                                break 'channel;
+                            }
+                            Some(ChannelCommand::Error(_)) => {
+                                send_close = false;
+                                break 'channel;
+                            }
+                        }
+                    }
+                    res = forward.next() => {
+                        match res {
+                            Some(Ok(bytes)) => {
+                                let frame = match pf_proto::encode_frame(
+                                    pf_proto::FRAME_DATA,
+                                    channel_id,
+                                    &bytes,
+                                ) {
+                                    Ok(frame) => frame,
+                                    Err(err) => {
+                                        log::error!(
+                                            "port forward mux: encode data failed on channel {channel_id}: {err}"
+                                        );
+                                        let msg = format!("编码转发数据失败：{err}");
+                                        error_frame = pf_proto::encode_frame(
+                                            pf_proto::FRAME_ERROR,
+                                            channel_id,
+                                            msg.as_bytes(),
+                                        )
+                                        .ok();
+                                        break 'channel;
+                                    }
+                                };
+                                if out_tx.send(frame).await.is_err() {
+                                    log::debug!(
+                                        "port forward mux: output closed on channel {channel_id}"
+                                    );
+                                    break 'channel;
+                                }
+                            }
+                            Some(Err(err)) => {
+                                log::debug!(
+                                    "port forward mux: target read failed on channel {channel_id}: {err}"
+                                );
+                                let msg = format!("读取目标服务失败：{err}");
+                                error_frame = pf_proto::encode_frame(
+                                    pf_proto::FRAME_ERROR,
+                                    channel_id,
+                                    msg.as_bytes(),
+                                )
+                                .ok();
+                                break 'channel;
+                            }
+                            None => {
+                                send_close = true;
+                                break 'channel;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(frame) = error_frame {
+            if out_tx.send(frame).await.is_err() {
+                log::debug!(
+                    "port forward mux: output closed before error frame on channel {channel_id}"
+                );
+            }
+        } else if send_close {
+            if let Ok(frame) =
+                pf_proto::encode_frame(pf_proto::FRAME_CLOSE, channel_id, &[])
+            {
+                if out_tx.send(frame).await.is_err() {
+                    log::debug!(
+                        "port forward mux: output closed before close frame on channel {channel_id}"
+                    );
+                }
+            }
+        }
+        let _ = ctl_tx.send(channel_id);
     }
 
     async fn send_permission(&mut self, permission: Permission, enabled: bool) {
@@ -1757,7 +2092,7 @@ impl Connection {
     }
 
     async fn connect_port_forward_if_needed(&mut self) -> bool {
-        if self.port_forward_socket.is_some() {
+        if self.is_port_forward() {
             return true;
         }
         let Some(login_request::Union::PortForward(pf)) = self.lr.union.as_ref() else {
@@ -1766,6 +2101,18 @@ impl Connection {
         let mut pf = pf.clone();
         let (mut addr, is_rdp) = Self::normalize_port_forward_target(&mut pf);
         self.port_forward_address = addr.clone();
+        if crate::is_support_tunnel_encryption(&self.lr.version)
+            && pf_proto::is_support_port_forward_mux(&self.lr.version)
+        {
+            // 新协议只在此之前完成登录，目标连接在收到 OPEN 帧时按需建立，
+            // 这样一条已登录通道可以被多个本地连接复用。
+            self.port_forward_mux = true;
+            log::info!(
+                "Port forward: mux mode enabled (peer {})",
+                self.lr.version
+            );
+            return true;
+        }
         match timeout(3000, TcpStream::connect(&addr)).await {
             Ok(Ok(sock)) => {
                 self.port_forward_socket = Some(Framed::new(sock, BytesCodec::new()));
@@ -1845,7 +2192,7 @@ impl Connection {
         raii::AuthedConnID::update_or_insert_session(self.session_key(), None, None);
         let (conn_type, auth_conn_type) = if self.file_transfer.is_some() {
             (1, AuthConnType::FileTransfer)
-        } else if self.port_forward_socket.is_some() {
+        } else if self.is_port_forward() {
             (2, AuthConnType::PortForward)
         } else if self.view_camera {
             (3, AuthConnType::ViewCamera)
@@ -1958,7 +2305,7 @@ impl Connection {
             pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
         }
 
-        if self.port_forward_socket.is_some() {
+        if self.is_port_forward() {
             let mut msg_out = Message::new();
             res.set_peer_info(pi);
             msg_out.set_login_response(res);
@@ -2157,9 +2504,14 @@ impl Connection {
     #[inline]
     fn is_remote(&self) -> bool {
         self.file_transfer.is_none()
-            && self.port_forward_socket.is_none()
+            && !self.is_port_forward()
             && !self.view_camera
             && !self.terminal
+    }
+
+    #[inline]
+    fn is_port_forward(&self) -> bool {
+        self.port_forward_socket.is_some() || self.port_forward_mux
     }
 
     fn try_sub_monitor_services(&mut self) {
@@ -3065,7 +3417,7 @@ impl Connection {
                 }
             }
         } else if self.authorized {
-            if self.port_forward_socket.is_some() {
+            if self.is_port_forward() {
                 return true;
             }
             match msg.union {
@@ -4899,6 +5251,7 @@ impl Connection {
         let data = ipc::Data::Close;
         self.tx_to_cm.send(data).ok();
         self.port_forward_socket.take();
+        self.port_forward_mux = false;
         // 连接关闭时终止仍在运行的 Phase3 打洞任务，避免任务泄漏
         if let Some(t) = self.phase3_task.take() {
             t.abort();

@@ -1,8 +1,13 @@
-use std::sync::{Arc, Mutex, RwLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, RwLock},
+};
 
 use crate::client::*;
+use crate::port_forward_proto::{self as pf_proto, ChannelCommand};
 use hbb_common::{
     allow_err, anyhow, bail,
+    bytes::Bytes,
     config::READ_TIMEOUT,
     futures::{FutureExt, SinkExt, StreamExt},
     log,
@@ -10,7 +15,7 @@ use hbb_common::{
     protobuf::Message as _,
     rendezvous_proto::ConnType,
     tcp, timeout,
-    tokio::{self, net::TcpStream, sync::mpsc},
+    tokio::{self, net::TcpStream, sync::mpsc, time::Duration},
     tokio_util::codec::{BytesCodec, Framed},
     ResultType, Stream,
 };
@@ -36,6 +41,19 @@ struct TunnelStatus {
     bytes: u64,
     /// 最近一次失败原因（空 = 没失败过）。
     last_error: String,
+    /// 当前阶段（0=本地监听，1=连接被控端，2=登录验证，3=隧道就绪，4=转发中）。
+    step: u8,
+    /// 当前阶段的机器标识。
+    stage: String,
+    /// 当前阶段的详细描述，供界面显示实时进展。
+    stage_text: String,
+    /// 最近一次失败是否发生在当前阶段。
+    failed: bool,
+    /// 打洞/中继阶段上报（来自 Client::start）。
+    punch_status: String,
+    punch_info: String,
+    /// 是否已有一条可复用的（多路复用）隧道会话。
+    ready: bool,
 }
 
 // Vec 可以用 const 初始化（HashMap 不行），条目数等于"用过端口转发的 peer 数"，很小。
@@ -55,6 +73,56 @@ fn with_status(peer_id: &str, f: impl FnOnce(&mut TunnelStatus)) {
     f(&mut v[idx].1);
 }
 
+fn status_set_stage(peer_id: &str, step: u8, stage: &str, text: &str) {
+    with_status(peer_id, |s| {
+        s.step = step;
+        s.stage = stage.to_owned();
+        s.stage_text = text.to_owned();
+        s.failed = false;
+    });
+}
+
+fn status_set_failed_text(peer_id: &str, text: &str) {
+    with_status(peer_id, |s| {
+        s.stage_text = text.to_owned();
+        s.failed = true;
+    });
+}
+
+fn status_set_listening(peer_id: &str, local_port: i32, remote_host: &str, remote_port: i32) {
+    with_status(peer_id, |s| {
+        s.local_port = local_port;
+        s.remote_host = remote_host.to_owned();
+        s.remote_port = remote_port;
+        s.step = 0;
+        s.stage = "listening".to_owned();
+        s.stage_text = format!("本地 127.0.0.1:{} 等待本地客户端连接", local_port);
+        s.failed = false;
+        s.last_error.clear();
+    });
+}
+
+fn status_begin_connection(peer_id: &str, text: &str) {
+    with_status(peer_id, |s| {
+        s.step = 4;
+        s.stage = "local_connected".to_owned();
+        s.stage_text = text.to_owned();
+        s.failed = false;
+        s.last_error.clear();
+        s.punch_status.clear();
+        s.punch_info.clear();
+    });
+}
+
+/// 由 `Client::start` 的 `Interface::report_punch_status` 转发进来，
+/// 让界面在「连接被控端」阶段能看到打洞/中继的子阶段进展。
+pub(crate) fn status_set_punch(peer_id: &str, status: &str, info: &str) {
+    with_status(peer_id, |s| {
+        s.punch_status = status.to_owned();
+        s.punch_info = info.to_owned();
+    });
+}
+
 fn status_set_connected(
     peer_id: &str,
     direct: bool,
@@ -65,12 +133,104 @@ fn status_set_connected(
 ) {
     with_status(peer_id, |s| {
         s.active = s.active.saturating_add(1);
+        s.ready = false;
         s.direct = direct;
         s.secure = secure;
         s.local_port = local_port;
         s.remote_host = remote_host.to_owned();
         s.remote_port = remote_port;
         s.last_error.clear();
+        s.step = 4;
+        s.stage = "forwarding".to_owned();
+        s.stage_text = format!(
+            "隧道已建立（{}），正在转发数据",
+            if direct { "直连" } else { "中继" }
+        );
+        s.failed = false;
+    });
+}
+
+/// 预认证完成、等待本地客户端连接：持久隧道已就绪。
+fn status_set_ready(
+    peer_id: &str,
+    direct: bool,
+    secure: bool,
+    local_port: i32,
+    remote_host: &str,
+    remote_port: i32,
+) {
+    with_status(peer_id, |s| {
+        s.active = 0;
+        s.ready = true;
+        s.direct = direct;
+        s.secure = secure;
+        s.local_port = local_port;
+        s.remote_host = remote_host.to_owned();
+        s.remote_port = remote_port;
+        s.step = 3;
+        s.stage = "ready".to_owned();
+        s.stage_text = format!(
+            "隧道已就绪（{}），等待本地客户端连接",
+            if direct { "直连" } else { "中继" }
+        );
+        s.failed = false;
+        s.last_error.clear();
+    });
+}
+
+fn status_set_forwarding(peer_id: &str, active: usize) {
+    with_status(peer_id, |s| {
+        s.active = active;
+        s.step = 4;
+        s.stage = "forwarding".to_owned();
+        s.stage_text = format!("复用已建立的通道转发数据（当前 {} 条连接）", active);
+        s.failed = false;
+        s.last_error.clear();
+    });
+}
+
+fn status_set_mux_closed(peer_id: &str, active: usize, nbytes: u64, error: Option<&str>) {
+    with_status(peer_id, |s| {
+        s.active = active;
+        s.bytes = s.bytes.saturating_add(nbytes);
+        if let Some(err) = error {
+            s.last_error = err.to_owned();
+            s.failed = true;
+            s.stage_text = format!("复用通道转发失败：{err}");
+        } else if active == 0 && !s.failed && s.last_error.is_empty() {
+            if s.ready {
+                s.step = 3;
+                s.stage = "ready".to_owned();
+                s.stage_text = if s.local_port > 0 {
+                    format!(
+                        "隧道已就绪（{}），本地 127.0.0.1:{} 等待本地客户端连接",
+                        if s.direct { "直连" } else { "中继" },
+                        s.local_port
+                    )
+                } else {
+                    "隧道已就绪，等待本地客户端连接".to_owned()
+                };
+            } else {
+                s.step = 0;
+                s.stage = "listening".to_owned();
+                s.stage_text = if s.local_port > 0 {
+                    format!("本地 127.0.0.1:{} 等待本地客户端连接", s.local_port)
+                } else {
+                    "等待本地客户端连接".to_owned()
+                };
+            }
+        }
+    });
+}
+
+fn status_set_session_lost(peer_id: &str, err: &str) {
+    with_status(peer_id, |s| {
+        s.active = 0;
+        s.ready = false;
+        s.last_error = err.to_owned();
+        s.failed = true;
+        s.stage = "disconnected".to_owned();
+        s.stage_text = format!("隧道连接已断开：{err}；下一个本地连接将重新建立通道");
     });
 }
 
@@ -78,12 +238,22 @@ fn status_set_closed(peer_id: &str, nbytes: u64) {
     with_status(peer_id, |s| {
         s.active = s.active.saturating_sub(1);
         s.bytes = s.bytes.saturating_add(nbytes);
+        if s.active == 0 && !s.failed && s.last_error.is_empty() {
+            s.step = 0;
+            s.stage = "listening".to_owned();
+            s.stage_text = if s.local_port > 0 {
+                format!("本地 127.0.0.1:{} 等待本地客户端连接", s.local_port)
+            } else {
+                "等待本地客户端连接".to_owned()
+            };
+        }
     });
 }
 
 fn status_set_error(peer_id: &str, err: &str) {
     with_status(peer_id, |s| {
         s.last_error = err.to_owned();
+        s.failed = true;
     });
 }
 
@@ -120,6 +290,12 @@ pub fn status_json(peer_id: Option<&str>) -> String {
         "remote_port": s.remote_port,
         "bytes": s.bytes,
         "last_error": s.last_error,
+        "step": s.step,
+        "stage": s.stage,
+        "stage_text": s.stage_text,
+        "failed": s.failed,
+        "punch_status": s.punch_status,
+        "punch_info": s.punch_info,
     })
     .to_string()
 }
@@ -190,6 +366,102 @@ pub fn clear_rdp_credentials() {
 #[cfg(not(target_os = "windows"))]
 pub fn clear_rdp_credentials() {}
 
+struct ConnectedTunnel {
+    stream: Stream,
+    direct: bool,
+    secure: bool,
+    keep_alive: Option<mpsc::UnboundedSender<()>>,
+    mux: bool,
+}
+
+enum LoginOutcome {
+    Connected(ConnectedTunnel),
+    Aborted,
+    Closed,
+}
+
+enum ListenerSession {
+    Mux {
+        open_tx: mpsc::UnboundedSender<TcpStream>,
+        task: tokio::task::JoinHandle<()>,
+    },
+    Legacy(ConnectedTunnel),
+}
+
+enum AttachResult {
+    Session(ListenerSession),
+    Legacy,
+    Failed,
+    Closed,
+}
+
+struct MuxLocalChannel {
+    tx: mpsc::UnboundedSender<ChannelCommand>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+struct MuxChannels {
+    map: HashMap<u32, MuxLocalChannel>,
+}
+
+impl MuxChannels {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.map.contains_key(&id)
+    }
+
+    fn get(&self, id: &u32) -> Option<&MuxLocalChannel> {
+        self.map.get(id)
+    }
+
+    fn insert(&mut self, id: u32, channel: MuxLocalChannel) {
+        self.map.insert(id, channel);
+    }
+
+    fn remove(&mut self, id: &u32) {
+        self.map.remove(id);
+    }
+
+    fn abort_all(&mut self) {
+        for (_, channel) in self.map.drain() {
+            channel.task.abort();
+        }
+    }
+}
+
+impl Drop for MuxChannels {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+enum MuxControl {
+    ChannelClosed {
+        id: u32,
+        nbytes: u64,
+        error: Option<String>,
+    },
+}
+
+fn alloc_channel_id(next_id: &mut u32, channels: &MuxChannels) -> u32 {
+    loop {
+        let id = *next_id;
+        *next_id = if id == u32::MAX { 1 } else { id + 1 };
+        if !channels.contains(id) {
+            return id;
+        }
+    }
+}
+
 pub async fn listen(
     id: String,
     password: String,
@@ -219,6 +491,7 @@ pub async fn listen(
             "",
         );
     }
+    lc.write().unwrap().port_forward = (remote_host.clone(), remote_port);
     if is_rdp {
         if let Err(err) = run_rdp(addr.port()) {
             status_set_error(&id, &err.to_string());
@@ -230,78 +503,150 @@ pub async fn listen(
     // 注意：循环里的 `addr` 是被 accept 的连接方地址（临时端口），
     // 状态里要显示的是隧道自己的本地监听端口，所以先存下来。
     let listen_port = addr.port() as i32;
-    loop {
+    if !is_rdp {
+        status_set_listening(&id, listen_port, &remote_host, remote_port);
+    }
+
+    // 监听一开始就先建立并认证一条到被控端的通道。新版本客户端/被控端
+    // 会基于这条通道做多路复用，本地有多个 SSH 等连接时只复用、不再
+    // 逐个连接+登录（避免每次本地连接都在登录完成前被 SSH 断开）。
+    // 旧版对端退化为一次性通道，等第一个本地连接到来后再转发。
+    let mut session: Option<ListenerSession> = None;
+    match connect_and_login(
+        &id,
+        &password,
+        &mut ui_receiver,
+        interface.clone(),
+        key,
+        token,
+        is_rdp,
+    )
+    .await
+    {
+        Ok(LoginOutcome::Connected(conn)) => {
+            if conn.mux {
+                let direct = conn.direct;
+                let secure = conn.secure;
+                let (open_tx, task) = spawn_mux_session(
+                    id.clone(),
+                    listen_port,
+                    conn.stream,
+                    conn.keep_alive,
+                    interface.clone(),
+                );
+                status_set_ready(&id, direct, secure, listen_port, &remote_host, remote_port);
+                session = Some(ListenerSession::Mux { open_tx, task });
+                log::info!("port forward: persistent mux session ready");
+            } else {
+                log::info!(
+                    "port forward: peer does not support persistent mux, using legacy connection"
+                );
+                session = Some(ListenerSession::Legacy(conn));
+            }
+        }
+        Ok(LoginOutcome::Aborted) => {
+            status_set_error(&id, "登录验证失败");
+            status_set_failed_text(&id, "登录验证失败，请查看提示");
+            status_set_closed(&id, 0);
+            log::info!("port forward: pre-connect aborted during login");
+        }
+        Ok(LoginOutcome::Closed) => {
+            log::info!("port forward: closed by UI during pre-connect");
+            status_reset(&id);
+            if is_rdp {
+                clear_rdp_credentials();
+            }
+            return Ok(());
+        }
+        Err(err) => {
+            log::warn!("port forward: pre-connect failed: {err}");
+            status_set_error(&id, &err.to_string());
+            status_set_failed_text(&id, &format!("连接失败：{err}"));
+            status_set_closed(&id, 0);
+            interface.on_establish_connection_error(err.to_string());
+        }
+    }
+
+    'listen: loop {
         tokio::select! {
-            Ok((forward, addr)) = listener.accept() => {
+            res = listener.accept() => {
+                let Ok((forward, addr)) = res else {
+                    continue;
+                };
                 log::info!("new connection from {:?}", addr);
-                lc.write().unwrap().port_forward = (remote_host.clone(), remote_port);
-                let id = id.clone();
-                let password = password.clone();
-                let mut forward = Framed::new(forward, BytesCodec::new());
-                match connect_and_login(&id, &password, &mut ui_receiver, interface.clone(), &mut forward, key, token, is_rdp).await {
-                    Ok(Some((stream, direct, secure, keep_alive))) => {
-                        let interface = interface.clone();
-                        let target = format!("{}:{}", remote_host, remote_port);
-                        status_set_connected(
-                            &id,
-                            direct,
-                            secure,
-                            listen_port,
-                            &remote_host,
-                            remote_port,
-                        );
-                        let status_id = id.clone();
-                        tokio::spawn(async move {
-                            let began = std::time::Instant::now();
-                            match run_forward(forward, stream, secure, keep_alive).await {
-                                Ok(nbytes) => {
-                                    status_set_closed(&status_id, nbytes);
-                                    let elapsed = began.elapsed();
-                                    log::info!(
-                                        "connection from {:?} closed ({} bytes, {:?})",
-                                        addr,
-                                        nbytes,
-                                        elapsed
-                                    );
-                                    // 秒断且零字节：几乎一定是目标端口没开/被拒绝。
-                                    // 原实现这里只写 log，界面上毫无反馈，用户以为隧道没生效。
-                                    if nbytes == 0 && elapsed.as_secs() < 2 {
-                                        status_set_error(&status_id, "目标端口没有服务在监听，或被防火墙/对端拒绝");
-                                        interface.msgbox(
-                                            "error",
-                                            "Port Forward",
-                                            &format!(
-                                                "{} 立即断开了连接（0 字节）。\n目标端口可能没有服务在监听，或被防火墙/对端拒绝。",
-                                                target
-                                            ),
-                                            "",
-                                        );
-                                    }
+                status_begin_connection(
+                    &id,
+                    &format!("本地客户端 {} 已接入，准备转发数据", addr),
+                );
+                let mut forward = Some(forward);
+                match session.take() {
+                    Some(ListenerSession::Mux { open_tx, task }) => {
+                        if task.is_finished() {
+                            task.abort();
+                            log::warn!("port forward: mux session has finished, reconnecting");
+                        } else if let Some(local) = forward.take() {
+                            match open_tx.send(local) {
+                                Ok(()) => {
+                                    session = Some(ListenerSession::Mux { open_tx, task });
+                                    continue;
                                 }
                                 Err(err) => {
-                                    status_set_closed(&status_id, 0);
-                                    status_set_error(&status_id, &err.to_string());
-                                    interface.msgbox("error", "Error", &err.to_string(), "");
-                                    log::info!("connection from {:?} closed with error", addr);
+                                    task.abort();
+                                    forward = Some(err.0);
+                                    log::warn!("port forward: mux session closed, reconnecting");
                                 }
                             }
-                        });
+                        }
                     }
-                    Err(err) => {
-                        status_set_error(&id, &err.to_string());
-                        interface.on_establish_connection_error(err.to_string());
+                    Some(ListenerSession::Legacy(conn)) => {
+                        if let Some(local) = forward.take() {
+                            start_legacy_forward(
+                                local,
+                                conn,
+                                &id,
+                                listen_port,
+                                &remote_host,
+                                remote_port,
+                                interface.clone(),
+                                addr,
+                            );
+                            continue;
+                        }
                     }
-                    // 登录阶段被 UI 中断（例如用户取消了密码输入）：错误已经由
-                    // handle_login_error 反馈给界面了，这里只记日志。
-                    Ok(None) => {
-                        log::info!("port forward: connection aborted during login from {:?}", addr);
+                    None => {}
+                }
+                let Some(forward) = forward else {
+                    continue;
+                };
+                match establish_and_attach(
+                    forward,
+                    addr,
+                    &id,
+                    &password,
+                    &mut ui_receiver,
+                    interface.clone(),
+                    key,
+                    token,
+                    is_rdp,
+                    &remote_host,
+                    remote_port,
+                    listen_port,
+                )
+                .await
+                {
+                    AttachResult::Session(new_session) => {
+                        session = Some(new_session);
+                    }
+                    AttachResult::Legacy | AttachResult::Failed => {}
+                    AttachResult::Closed => {
+                        break 'listen;
                     }
                 }
             }
             d = ui_receiver.recv() => {
                 match d {
-                    Some(Data::Close) => {
-                        break;
+                    Some(Data::Close) | None => {
+                        break 'listen;
                     }
                     Some(Data::NewRDP) => {
                         if let Err(err) = run_rdp(addr.port()) {
@@ -314,6 +659,9 @@ pub async fn listen(
             }
         }
     }
+    if let Some(ListenerSession::Mux { task, .. }) = session.take() {
+        task.abort();
+    }
     // 监听结束（关闭标签/会话结束）：清掉这条隧道的状态，下次会话从零开始。
     status_reset(&id);
     if is_rdp {
@@ -322,16 +670,171 @@ pub async fn listen(
     Ok(())
 }
 
+async fn establish_and_attach(
+    forward: TcpStream,
+    addr: std::net::SocketAddr,
+    id: &str,
+    password: &str,
+    ui_receiver: &mut mpsc::UnboundedReceiver<Data>,
+    interface: impl Interface,
+    key: &str,
+    token: &str,
+    is_rdp: bool,
+    remote_host: &str,
+    remote_port: i32,
+    listen_port: i32,
+) -> AttachResult {
+    match connect_and_login(
+        id,
+        password,
+        ui_receiver,
+        interface.clone(),
+        key,
+        token,
+        is_rdp,
+    )
+    .await
+    {
+        Ok(LoginOutcome::Connected(conn)) => {
+            if conn.mux {
+                let direct = conn.direct;
+                let secure = conn.secure;
+                let (open_tx, task) = spawn_mux_session(
+                    id.to_owned(),
+                    listen_port,
+                    conn.stream,
+                    conn.keep_alive,
+                    interface.clone(),
+                );
+                status_set_ready(id, direct, secure, listen_port, remote_host, remote_port);
+                match open_tx.send(forward) {
+                    Ok(()) => AttachResult::Session(ListenerSession::Mux { open_tx, task }),
+                    Err(err) => {
+                        task.abort();
+                        drop(err);
+                        status_set_error(id, "端口转发会话启动失败");
+                        status_set_failed_text(id, "端口转发会话启动失败");
+                        status_set_closed(id, 0);
+                        interface.on_establish_connection_error("端口转发会话启动失败".to_owned());
+                        AttachResult::Failed
+                    }
+                }
+            } else {
+                let direct = conn.direct;
+                let secure = conn.secure;
+                status_set_connected(id, direct, secure, listen_port, remote_host, remote_port);
+                start_legacy_forward(
+                    forward,
+                    conn,
+                    id,
+                    listen_port,
+                    remote_host,
+                    remote_port,
+                    interface,
+                    addr,
+                );
+                AttachResult::Legacy
+            }
+        }
+        Ok(LoginOutcome::Aborted) => {
+            status_set_error(id, "登录验证失败");
+            status_set_failed_text(id, "登录验证失败，请查看提示");
+            status_set_closed(id, 0);
+            log::info!(
+                "port forward: connection aborted during login from {:?}",
+                addr
+            );
+            AttachResult::Failed
+        }
+        Ok(LoginOutcome::Closed) => AttachResult::Closed,
+        Err(err) => {
+            log::warn!("port forward: login failed from {:?}: {err}", addr);
+            status_set_error(id, &err.to_string());
+            status_set_failed_text(id, &format!("连接失败：{err}"));
+            status_set_closed(id, 0);
+            interface.on_establish_connection_error(err.to_string());
+            AttachResult::Failed
+        }
+    }
+}
+
+fn start_legacy_forward(
+    forward: TcpStream,
+    conn: ConnectedTunnel,
+    id: &str,
+    listen_port: i32,
+    remote_host: &str,
+    remote_port: i32,
+    interface: impl Interface,
+    addr: std::net::SocketAddr,
+) {
+    status_set_connected(
+        id,
+        conn.direct,
+        conn.secure,
+        listen_port,
+        remote_host,
+        remote_port,
+    );
+    let id = id.to_owned();
+    let target = format!("{}:{}", remote_host, remote_port);
+    let forward = Framed::new(forward, BytesCodec::new());
+    let ConnectedTunnel {
+        stream,
+        secure,
+        keep_alive,
+        ..
+    } = conn;
+    tokio::spawn(async move {
+        let began = std::time::Instant::now();
+        match run_forward(forward, stream, secure, keep_alive).await {
+            Ok(nbytes) => {
+                let elapsed = began.elapsed();
+                log::info!(
+                    "connection from {:?} closed ({} bytes, {:?})",
+                    addr,
+                    nbytes,
+                    elapsed
+                );
+                // 秒断且零字节：几乎一定是目标端口没开/被拒绝。
+                // 原实现这里只写 log，界面上毫无反馈，用户以为隧道没生效。
+                if nbytes == 0 && elapsed.as_secs() < 2 {
+                    status_set_error(&id, "目标端口没有服务在监听，或被防火墙/对端拒绝");
+                    status_set_failed_text(&id, "目标端口没有服务在监听，或被防火墙/对端拒绝");
+                    status_set_closed(&id, nbytes);
+                    interface.msgbox(
+                        "error",
+                        "Port Forward",
+                        &format!(
+                            "{} 立即断开了连接（0 字节）。\n目标端口可能没有服务在监听，或被防火墙/对端拒绝。",
+                            target
+                        ),
+                        "",
+                    );
+                } else {
+                    status_set_closed(&id, nbytes);
+                }
+            }
+            Err(err) => {
+                status_set_error(&id, &err.to_string());
+                status_set_failed_text(&id, &format!("转发失败：{err}"));
+                status_set_closed(&id, 0);
+                interface.msgbox("error", "Error", &err.to_string(), "");
+                log::info!("connection from {:?} closed with error", addr);
+            }
+        }
+    });
+}
+
 async fn connect_and_login(
     id: &str,
     password: &str,
     ui_receiver: &mut mpsc::UnboundedReceiver<Data>,
     interface: impl Interface,
-    forward: &mut Framed<TcpStream, BytesCodec>,
     key: &str,
     token: &str,
     is_rdp: bool,
-) -> ResultType<Option<(Stream, bool, bool, Option<mpsc::UnboundedSender<()>>)>> {
+) -> ResultType<LoginOutcome> {
     let conn_type = if is_rdp {
         ConnType::RDP
     } else {
@@ -341,19 +844,26 @@ async fn connect_and_login(
     let mut started = None;
     let mut last_err = None;
     for attempt in 0..3u32 {
+        status_set_stage(
+            id,
+            1,
+            "connecting_peer",
+            &format!("正在连接被控端（第 {}/3 次尝试）", attempt + 1),
+        );
         match Client::start(id, key, token, conn_type, interface.clone()).await {
             Ok(v) => {
                 started = Some(v);
                 break;
             }
             Err(err) => {
-                log::warn!("port forward: connect attempt {} failed: {err}", attempt + 1);
+                log::warn!(
+                    "port forward: connect attempt {} failed: {err}",
+                    attempt + 1
+                );
                 last_err = Some(err);
                 if attempt < 2 {
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        600 * (1u64 << attempt),
-                    ))
-                    .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(600 * (1u64 << attempt)))
+                        .await;
                 }
             }
         }
@@ -361,18 +871,19 @@ async fn connect_and_login(
     let ((mut stream, direct, _pk, _kcp, _stream_type), (feedback, rendezvous_server, ..)) =
         match started {
             Some(v) => v,
-            None => return Err(last_err.unwrap()),
+            None => {
+                return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无法连接被控端")));
+            }
         };
     interface.update_direct(Some(direct));
-    let mut buffer = Vec::new();
     let mut received = false;
+    status_set_stage(id, 2, "authenticating", "被控端已连接，正在进行登录验证");
 
     // 这个 sender 一旦被 drop，健康检查连接就会关闭（hc_connection_ 里 rx.recv() 返回 None）。
-    // 必须一直持有到转发结束，否则转发期间没有心跳，中继/对端可能把会话判死——表现为隧道
-    // 用一会儿就断。所以作为返回值传出去，由 run_forward 持有。
+    // 必须一直持有到转发/复用期间，否则转发期间没有心跳，中继/对端可能把会话判死。
     let keep_alive = hc_connection(feedback, rendezvous_server, token).await;
 
-    // 被控端版本，登录成功后从 PeerInfo 里取；用它来决定隧道是否加密。
+    // 被控端版本，登录成功后从 PeerInfo 里取；用它来决定隧道是否加密及能否多路复用。
     let mut peer_version = String::new();
 
     loop {
@@ -394,16 +905,22 @@ async fn connect_and_login(
                         Some(message::Union::LoginResponse(lr)) => match lr.union {
                             Some(login_response::Union::Error(err)) => {
                                 if !interface.handle_login_error(&err) {
-                                    return Ok(None);
+                                    return Ok(LoginOutcome::Aborted);
                                 }
                             }
                             Some(login_response::Union::PeerInfo(pi)) => {
                                 peer_version = pi.version.clone();
                                 interface.handle_peer_info(pi);
+                                status_set_stage(
+                                    id,
+                                    2,
+                                    "authenticated",
+                                    "登录验证通过，正在建立转发通道",
+                                );
                                 break;
                             }
                             _ => {}
-                        }
+                        },
                         Some(message::Union::TestDelay(t)) => {
                             interface.handle_test_delay(t, &mut stream).await;
                         }
@@ -425,18 +942,11 @@ async fn connect_and_login(
                     Some(Data::Message(msg)) => {
                         allow_err!(stream.send(&msg).await);
                     }
+                    Some(Data::Close) | None => {
+                        log::info!("port forward: closed by UI during login");
+                        return Ok(LoginOutcome::Closed);
+                    }
                     _ => {}
-                }
-            },
-            res = forward.next() => {
-                if let Some(Ok(bytes)) = res {
-                    buffer.extend(bytes);
-                } else {
-                    // 本地客户端在登录完成前就断开了（例如用户关掉 mstsc、
-                    // 或密码输到一半取消）。旧实现返回 Ok(None)，被 listen 的
-                    // `_ => {}` 静默吞掉，界面永远停在"连接中"。这里当成错误抛出，
-                    // 让上层给界面一个明确的结果。
-                    bail!("本地客户端在登录完成前断开连接");
                 }
             },
         }
@@ -450,16 +960,274 @@ async fn connect_and_login(
         log::info!("port forward: 对端 {peer_version} 不支持加密，退回裸流");
         stream.set_raw();
     }
-    // 状态条（直连/中继、是否加密）由 status_set_connected 经
-    // main_get_common("port-forward-status:<peer id>") 下发，不需要再单独推事件。
-    if !buffer.is_empty() {
-        if encrypted {
-            allow_err!(stream.send_raw(buffer).await);
-        } else {
-            allow_err!(stream.send_bytes(buffer.into()).await);
+    let mux = encrypted && pf_proto::is_support_port_forward_mux(&peer_version);
+    if mux {
+        log::info!("port forward: 启用持久复用隧道 (peer {peer_version})");
+    } else {
+        log::info!("port forward: 对端 {peer_version} 不支持持久复用，使用单连接模式");
+    }
+    Ok(LoginOutcome::Connected(ConnectedTunnel {
+        stream,
+        direct,
+        secure: encrypted,
+        keep_alive,
+        mux,
+    }))
+}
+
+fn spawn_mux_session(
+    id: String,
+    listen_port: i32,
+    stream: Stream,
+    keep_alive: Option<mpsc::UnboundedSender<()>>,
+    interface: impl Interface,
+) -> (
+    mpsc::UnboundedSender<TcpStream>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (open_tx, open_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(run_mux_session(
+        id,
+        listen_port,
+        stream,
+        keep_alive,
+        open_rx,
+        interface,
+    ));
+    (open_tx, task)
+}
+
+async fn run_mux_session(
+    id: String,
+    _listen_port: i32,
+    mut stream: Stream,
+    _keep_alive: Option<mpsc::UnboundedSender<()>>,
+    mut open_rx: mpsc::UnboundedReceiver<TcpStream>,
+    interface: impl Interface,
+) {
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<MuxControl>();
+    let (ui_err_tx, mut ui_err_rx) = mpsc::unbounded_channel::<String>();
+    let ui_interface = interface.clone();
+    tokio::spawn(async move {
+        while let Some(text) = ui_err_rx.recv().await {
+            ui_interface.msgbox("error", "Port Forward", &text, "");
+        }
+    });
+    let mut channels = MuxChannels::new();
+    let result = run_mux_loop(
+        id.clone(),
+        &mut stream,
+        &mut open_rx,
+        &mut channels,
+        out_tx,
+        &mut out_rx,
+        ctl_tx,
+        &mut ctl_rx,
+        ui_err_tx,
+    )
+    .await;
+    let open_channels = channels.len();
+    channels.abort_all();
+    if let Err(err) = result {
+        let err = err.to_string();
+        status_set_session_lost(&id, &err);
+        if open_channels > 0 {
+            interface.msgbox(
+                "error",
+                "Port Forward",
+                &format!("端口转发隧道已断开：{err}"),
+                "",
+            );
         }
     }
-    Ok(Some((stream, direct, encrypted, keep_alive)))
+}
+
+async fn run_mux_loop(
+    id: String,
+    stream: &mut Stream,
+    open_rx: &mut mpsc::UnboundedReceiver<TcpStream>,
+    channels: &mut MuxChannels,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    out_rx: &mut mpsc::Receiver<Vec<u8>>,
+    ctl_tx: mpsc::UnboundedSender<MuxControl>,
+    ctl_rx: &mut mpsc::UnboundedReceiver<MuxControl>,
+    ui_err_tx: mpsc::UnboundedSender<String>,
+) -> ResultType<()> {
+    let mut next_channel_id: u32 = 1;
+    loop {
+        tokio::select! {
+            Some(local) = open_rx.recv() => {
+                if channels.len() >= pf_proto::MAX_CHANNELS {
+                    drop(local);
+                    let _ = ui_err_tx.send(format!(
+                        "同时转发连接数已达上限（{}），已拒绝新的本地连接",
+                        pf_proto::MAX_CHANNELS
+                    ));
+                    continue;
+                }
+                let channel_id = alloc_channel_id(&mut next_channel_id, channels);
+                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ChannelCommand>();
+                let task = tokio::spawn(run_local_mux_channel(
+                    channel_id,
+                    local,
+                    cmd_rx,
+                    out_tx.clone(),
+                    ctl_tx.clone(),
+                ));
+                channels.insert(channel_id, MuxLocalChannel { tx: cmd_tx, task });
+                status_set_forwarding(&id, channels.len());
+            }
+            Some(frame) = out_rx.recv() => {
+                match timeout(10_000, stream.send_raw(frame)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => bail!("端口转发写通道失败：{err}"),
+                    Err(_) => bail!("端口转发写通道超时"),
+                }
+            }
+            res = stream.next() => {
+                match res {
+                    Some(Ok(bytes)) => {
+                        let (frame_type, channel_id, payload) = pf_proto::decode_frame(&bytes)?;
+                        match frame_type {
+                            pf_proto::FRAME_DATA => {
+                                if let Some(channel) = channels.get(&channel_id) {
+                                    let _ = channel
+                                        .tx
+                                        .send(ChannelCommand::Data(payload.as_ref().to_vec()));
+                                }
+                            }
+                            pf_proto::FRAME_CLOSE => {
+                                if let Some(channel) = channels.get(&channel_id) {
+                                    let _ = channel.tx.send(ChannelCommand::Close);
+                                }
+                            }
+                            pf_proto::FRAME_ERROR => {
+                                let msg = String::from_utf8_lossy(payload.as_ref()).to_string();
+                                if let Some(channel) = channels.get(&channel_id) {
+                                    let _ = ui_err_tx.send(msg.clone());
+                                    let _ = channel.tx.send(ChannelCommand::Error(msg));
+                                }
+                            }
+                            _ => bail!("端口转发收到非法帧类型：{}", frame_type),
+                        }
+                    }
+                    Some(Err(err)) => bail!("端口转发读通道失败：{err}"),
+                    None => bail!("端口转发通道已被对端关闭"),
+                }
+            }
+            Some(control) = ctl_rx.recv() => {
+                match control {
+                    MuxControl::ChannelClosed { id: channel_id, nbytes, error } => {
+                        channels.remove(&channel_id);
+                        status_set_mux_closed(&id, channels.len(), nbytes, error.as_deref());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_local_mux_channel(
+    channel_id: u32,
+    local: TcpStream,
+    mut cmd_rx: mpsc::UnboundedReceiver<ChannelCommand>,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    ctl_tx: mpsc::UnboundedSender<MuxControl>,
+) {
+    let mut local = Framed::new(local, BytesCodec::new());
+    let mut nbytes: u64 = 0;
+    let mut error: Option<String> = None;
+    let mut send_close = true;
+    // 先发 OPEN 帧让被控端按需建立到目标端口的连接，再转发本地数据。
+    let open = match pf_proto::encode_frame(pf_proto::FRAME_OPEN, channel_id, &[]) {
+        Ok(frame) => frame,
+        Err(err) => {
+            error = Some(err.to_string());
+            send_close = false;
+            let _ = ctl_tx.send(MuxControl::ChannelClosed {
+                id: channel_id,
+                nbytes,
+                error,
+            });
+            return;
+        }
+    };
+    if out_tx.send(open).await.is_err() {
+        send_close = false;
+        let _ = ctl_tx.send(MuxControl::ChannelClosed {
+            id: channel_id,
+            nbytes,
+            error,
+        });
+        return;
+    }
+    loop {
+        tokio::select! {
+            res = local.next() => {
+                match res {
+                    Some(Ok(bytes)) => {
+                        nbytes = nbytes.saturating_add(bytes.len() as u64);
+                        let frame = match pf_proto::encode_frame(
+                            pf_proto::FRAME_DATA,
+                            channel_id,
+                            &bytes,
+                        ) {
+                            Ok(frame) => frame,
+                            Err(err) => {
+                                error = Some(err.to_string());
+                                send_close = false;
+                                break;
+                            }
+                        };
+                        if out_tx.send(frame).await.is_err() {
+                            send_close = false;
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            command = cmd_rx.recv() => {
+                match command {
+                    Some(ChannelCommand::Data(data)) => {
+                        nbytes = nbytes.saturating_add(data.len() as u64);
+                        let sent = timeout(10_000, local.send(Bytes::from(data))).await;
+                        match sent {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                log::debug!("port forward mux: local write failed: {err}");
+                                break;
+                            }
+                            Err(_) => {
+                                log::debug!("port forward mux: local write timeout");
+                                break;
+                            }
+                        }
+                    }
+                    Some(ChannelCommand::Error(msg)) => {
+                        error = Some(msg);
+                        send_close = false;
+                        break;
+                    }
+                    Some(ChannelCommand::Close) | None => {
+                        send_close = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if send_close {
+        if let Ok(frame) = pf_proto::encode_frame(pf_proto::FRAME_CLOSE, channel_id, &[]) {
+            let _ = out_tx.send(frame).await;
+        }
+    }
+    let _ = ctl_tx.send(MuxControl::ChannelClosed {
+        id: channel_id,
+        nbytes,
+        error,
+    });
 }
 
 /// 攒批上限：单次转发最多合并这么大的数据，避免大流量时占用过多内存。
