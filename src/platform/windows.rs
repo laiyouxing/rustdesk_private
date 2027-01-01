@@ -565,6 +565,39 @@ pub fn get_current_session_id(share_rdp: bool) -> DWORD {
     unsafe { get_current_session(if share_rdp { TRUE } else { FALSE }) }
 }
 
+const SESSION_SWITCH_DEBOUNCE: Duration = Duration::from_millis(600);
+const SESSION_SWITCH_OBSERVATION_GAP: Duration = Duration::from_secs(2);
+
+fn is_valid_session_id(session_id: DWORD) -> bool {
+    session_id != 0 && session_id != u32::MAX
+}
+
+// 登录/锁屏过渡期间 Windows 可能短暂返回无活动会话（u32::MAX）或切到其它会话，
+// 只有在目标会话连续稳定观察一段时间后才允许切换，避免误杀正在运行的 server。
+fn session_switch_ready(
+    pending: &mut Option<(DWORD, Instant, Instant)>,
+    current_session: DWORD,
+    target_session: DWORD,
+) -> bool {
+    if !is_valid_session_id(target_session) || target_session == current_session {
+        *pending = None;
+        return false;
+    }
+    if !is_valid_session_id(current_session) {
+        *pending = None;
+        return true;
+    }
+    let now = Instant::now();
+    if let Some((session_id, first_seen, last_seen)) = pending.as_mut() {
+        if *session_id == target_session && last_seen.elapsed() <= SESSION_SWITCH_OBSERVATION_GAP {
+            *last_seen = now;
+            return first_seen.elapsed() >= SESSION_SWITCH_DEBOUNCE;
+        }
+    }
+    *pending = Some((target_session, now, now));
+    false
+}
+
 extern "system" {
     fn BlockInput(v: BOOL) -> BOOL;
 }
@@ -610,6 +643,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
     let mut stored_usid = None;
+    let mut pending_session: Option<(DWORD, Instant, Instant)> = None;
     // 更新后自愈：更新进程拉起客户端失败时会写 update-relaunch.pending，
     // 服务定期重试；拉起放到独立线程，避免同步 sleep 阻塞 IPC 循环，重试有上限。
     let mut last_relaunch_check = Instant::now();
@@ -621,11 +655,18 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
             .collect();
         if !sids.contains(&session_id) || !is_share_rdp() {
             let current_active_session = unsafe { get_current_session(share_rdp()) };
-            if session_id != current_active_session {
-                session_id = current_active_session;
+            if session_switch_ready(&mut pending_session, session_id, current_active_session) {
                 // https://github.com/rustdesk/rustdesk/discussions/10039
                 let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
                 if count == 0 {
+                    log::info!(
+                        "session changed from {} to {}",
+                        session_id,
+                        current_active_session
+                    );
+                    session_id = current_active_session;
+                    pending_session = None;
+                    stored_usid = None;
                     h_process = launch_server(session_id, true).await.unwrap_or(NULL);
                 }
             }
@@ -672,7 +713,9 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                             }
                             ipc::Data::UserSid(usid) => {
                                 if let Some(usid) = usid {
-                                    if session_id != usid {
+                                    if !is_valid_session_id(usid) {
+                                        log::warn!("ignore invalid user session id {}", usid);
+                                    } else if session_id != usid {
                                         log::info!(
                                             "session changed from {} to {}",
                                             session_id,
@@ -680,6 +723,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                                         );
                                         session_id = usid;
                                         stored_usid = Some(session_id);
+                                        pending_session = None;
                                         h_process =
                                             launch_server(session_id, true).await.unwrap_or(NULL);
                                     }
@@ -695,15 +739,16 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                 // timeout
                 unsafe {
                     let tmp = get_current_session(share_rdp());
-                    if tmp == 0xFFFFFFFF {
-                        continue;
-                    }
                     let mut close_sent = false;
-                    if tmp != session_id && stored_usid != Some(session_id) {
-                        log::info!("session changed from {} to {}", session_id, tmp);
-                        session_id = tmp;
+                    if session_switch_ready(&mut pending_session, session_id, tmp)
+                        && stored_usid != Some(session_id)
+                    {
                         let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
                         if count == 0 {
+                            log::info!("session changed from {} to {}", session_id, tmp);
+                            session_id = tmp;
+                            pending_session = None;
+                            stored_usid = None;
                             send_close_async("").await.ok();
                             close_sent = true;
                         }
